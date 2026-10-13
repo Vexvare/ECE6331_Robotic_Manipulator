@@ -11,8 +11,7 @@ int currentUs[JOINT_COUNT] = {};
 int gripperUs = GRIPPER_CENTER_US;
 bool initialized = false;
 
-// Pose conversion is still implemented in Robot.ino until the safety/API pass.
-Pose getCurrentPose();
+#include "Safety.h"
 
 void openGripper()
 {

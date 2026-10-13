@@ -1,18 +1,10 @@
 #include "MotionPlanner.h"
 #include "ServoController.h"
+#include "ArmController.h"
+#include "Safety.h"
 #include <math.h>
 #include <stdlib.h>
 
-// Shared robot state is still owned by Robot.ino at this step.
-// ArmController will take ownership in the next refactor stage.
-extern int currentUs[JOINT_COUNT];
-extern int gripperUs;
-extern bool initialized;
-
-// Implemented in Robot.ino. These preserve the existing safety and UI hooks.
-Pose getCurrentPose();
-bool poseIsSafe(const Pose &pose, bool report);
-void updateDisplay(bool force = false);
 
 // ==================================================================
 // MOTION SETTINGS
@@ -280,28 +272,30 @@ bool trajectoryIsSafe(
 
 bool emergencyStopRequested()
 {
-    if (!Serial.available())
-        return false;
+    // Blocking trajectories cannot dispatch normal commands. Drain pending
+    // input so an earlier I/P/etc. cannot prevent the operator's X from
+    // reaching the motion-abort check. Other commands are discarded.
+    // Accept X at the beginning of a line (optionally after whitespace).
+    static bool atLineStart = true;
 
-
-    int next = Serial.peek();
-
-
-    if (
-        next == 'X' ||
-        next == 'x'
-    )
+    while (Serial.available() > 0)
     {
-        Serial.read();
-
-        Serial.println(
-            F("\n*** MOTION ABORTED BY X ***")
-        );
-
-        return true;
+        const char c = (char)Serial.read();
+        if (c == '\n' || c == '\r')
+        {
+            atLineStart = true;
+            continue;
+        }
+        if (atLineStart && (c == ' ' || c == '\t'))
+            continue;
+        if (atLineStart && (c == 'X' || c == 'x'))
+        {
+            atLineStart = true;
+            Serial.println(F("\n*** MOTION ABORTED BY X ***"));
+            return true;
+        }
+        atLineStart = false;
     }
-
-
     return false;
 }
 

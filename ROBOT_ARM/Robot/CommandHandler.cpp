@@ -8,11 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// These pose/safety functions remain in Robot.ino until the later safety pass.
-Pose getCurrentPose();
-bool poseWithinJointLimits(const Pose &pose, bool report);
-bool geometricCollision(const Pose &pose, bool report);
-bool poseIsSafe(const Pose &pose, bool report);
+#include "Safety.h"
 
 // Private serial input storage.
 static char serialLine[128];
