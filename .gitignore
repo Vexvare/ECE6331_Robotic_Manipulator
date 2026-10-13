@@ -216,3 +216,42 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# ============================================================
+# Arduino Robotic Arm Project
+# ============================================================
+
+# Third-party Arduino libraries
+# Only ignore the root libraries directory.
+/libraries/
+
+# Arduino compiled files and build artifacts
+*.elf
+*.hex
+*.bin
+*.eep
+*.map
+*.o
+*.d
+*.a
+
+# Temporary and backup files
+*.tmp
+*.bak
+
+# Arduino IDE / VS Code local settings
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Arduino example sketches used for hardware testing
+# Uncomment if these are only temporary experiments.
+# /graphicstest/
+
+# ============================================================
+# End Arduino Robotic Arm Project
+# ============================================================
