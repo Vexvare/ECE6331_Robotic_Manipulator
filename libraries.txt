@@ -1,0 +1,12 @@
+# Arduino Library Manager dependencies
+# Install by name in Arduino IDE: Sketch > Include Library > Manage Libraries
+# Library versions are intentionally not pinned yet.
+
+Adafruit PWM Servo Driver Library
+Adafruit GFX Library
+Adafruit ST7735 and ST7789 Library
+Adafruit BusIO
+
+# Built into the Arduino AVR core (no separate Library Manager install):
+# Wire
+# SPI
