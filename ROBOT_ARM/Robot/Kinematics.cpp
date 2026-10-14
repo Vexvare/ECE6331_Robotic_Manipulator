@@ -9,7 +9,12 @@
 // Calibration source: remeasured pose tests + later GO physical observations.
 // Paper scale measured as 95 mm / 10 grid squares => 0.95 cm/square.
 // Grid-counted XY anchors were multiplied by 0.95; ruler-measured XY
-// outside the graph bounds were left unchanged; all measured Z untouched.
+// outside the graph bounds remain unchanged unless recorded on the makeshift
+// lower grid: Y=-9 printed at -8.55 cm; Y=-10 marked 2 cm below,
+// then further Y marks 1 cm apart. X there uses 1 cm spacing.
+// 3 affected calibration anchors were corrected by -0.55 cm Y.
+// This is approximate because the 2 cm gap was not precisely measured.
+// All measured Z untouched.
 // Measurement method for individual rows is documented below and in the audit.
 //
 // Experimental, bounded nonlinear DH refit (offline robust least-squares):
@@ -136,8 +141,8 @@ static const CalibrationAnchor ANCHORS[] PROGMEM = {
     {{85.600f,-70.000f,42.000f,-120.300f,-7.200f},{-2.375f,13.775f,6.000f}}, // DOWN-06 | GRID
     {{85.600f,-70.000f,37.000f,-123.000f,-7.200f},{-2.375f,12.350f,5.000f}}, // DOWN-07 | GRID
     {{85.600f,-70.000f,37.000f,-115.300f,-7.200f},{-1.900f,14.725f,5.500f}}, // DOWN-08 | GRID
-    {{-85.000f,-31.400f,-53.000f,-86.300f,-7.200f},{-3.000f,-25.000f,5.500f}}, // R-BA1 | RULER
-    {{-45.000f,-31.400f,-53.000f,-86.300f,-7.200f},{8.500f,-19.500f,5.500f}}, // R-BA2 | RULER
+    {{-85.000f,-31.400f,-53.000f,-86.300f,-7.200f},{-3.000f,-25.550f,5.500f}}, // R-BA1 | RULER
+    {{-45.000f,-31.400f,-53.000f,-86.300f,-7.200f},{8.500f,-20.050f,5.500f}}, // R-BA2 | RULER
     {{0.000f,-31.400f,-53.000f,-86.300f,-7.200f},{9.975f,-6.650f,5.500f}}, // R-BA3 | GRID
     {{45.000f,-31.400f,-53.000f,-86.300f,-7.200f},{8.550f,7.600f,5.500f}}, // R-BA4 | GRID
     {{85.000f,-31.400f,-53.000f,-86.300f,-7.200f},{-2.375f,13.300f,5.000f}}, // R-BA5 | GRID
@@ -154,7 +159,7 @@ static const CalibrationAnchor ANCHORS[] PROGMEM = {
     {{42.600f,-31.400f,-53.000f,0.000f,-7.200f},{17.000f,16.000f,25.000f}}, // R-YA3 | RULER
     {{42.600f,-31.400f,-53.000f,60.000f,-7.200f},{13.000f,13.000f,35.500f}}, // R-YA4 | RULER
     {{62.100f,-44.100f,-47.700f,-88.700f,-7.200f},{7.125f,11.400f,2.500f}}, // PHYSICAL_GO_NEAR_7_11_2 (grid) | GRID
-    {{-30.700f,-43.900f,-55.000f,-101.900f,-7.200f},{7.500f,-13.000f,2.500f}}, // PHYSICAL_GO_7_-7_3 (ruler/outside graph) | RULER
+    {{-30.700f,-43.900f,-55.000f,-101.900f,-7.200f},{7.500f,-13.550f,2.500f}}, // PHYSICAL_GO_7_-7_3 (ruler/outside graph) | RULER
     {{90.000f,-21.900f,-51.700f,-85.200f,-7.200f},{-0.950f,14.725f,9.500f}}, // PHYSICAL_GO_SOURCE_T3 (approx grid) | GRID
 };
 // Precomputed (measured XYZ - raw DH XYZ) for each anchor, in centimeters.
@@ -212,8 +217,8 @@ static const float ANCHOR_DH_RESIDUAL[][3] PROGMEM = {
     {-1.23790169f,+1.90077877f,+10.63562012f},
     {-1.25148153f,+0.36431122f,+8.32020950f},
     {-0.69619215f,+3.39835072f,+10.87780762f},
-    {-0.82038093f,-7.89727974f,-0.66640472f},
-    {+1.12130928f,-6.34747601f,-0.66640472f},
+    {-0.82038093f,-8.44727974f,-0.66640472f},
+    {+1.12130928f,-6.89747601f,-0.66640472f},
     {-2.30265999f,-3.98136663f,-0.66640472f},
     {+0.22147465f,-0.60869074f,-0.66640472f},
     {-1.53353500f,+0.30835438f,-1.16640472f},
@@ -230,7 +235,7 @@ static const float ANCHOR_DH_RESIDUAL[][3] PROGMEM = {
     {-1.34623909f,+0.19651031f,+36.93507004f},
     {+2.31407547f,+3.63658905f,+60.04677582f},
     {+2.24834919f,+0.29056358f,-0.09023666f},
-    {+1.07418633f,-4.93751431f,-1.61885357f},
+    {+1.07418633f,-5.48751431f,-1.61885357f},
     {+1.21793318f,+1.89995289f,+0.98140812f},
 };
 static_assert(sizeof(ANCHOR_DH_RESIDUAL)/sizeof(ANCHOR_DH_RESIDUAL[0]) ==
@@ -374,8 +379,15 @@ ToolAxis predictedToolAxis(const Pose &pose) {
     return axis;
 }
 bool pointOnGraph(const CartesianPoint &p) {
+    // The physical workspace includes printed graph paper plus the ruler-marked
+    // extension below printed Y=-9. Bounds describe the *measurement area*,
+    // not the robot's reachable workspace (IK and servo limits are separate).
+    const bool mock = p.y <= -10.55f;
+    const float minX = mock ? -9.0f : -8.55f;
+    const float maxX = mock ? 11.0f : 10.45f;
     return isfinite(p.x)&&isfinite(p.y)&&isfinite(p.z)&&
-           p.x>=-8.55f&&p.x<=10.45f&&p.y>=-8.55f&&p.y<=16.15f&&p.z>=0.0f;
+           p.x>=minX && p.x<=maxX &&
+           p.y>=-26.0f && p.y<=16.15f && p.z>=0.0f;
 }
 static float distanceTo(const Pose &q,const CartesianPoint &target) {
     CartesianPoint a=forwardKinematics(q);

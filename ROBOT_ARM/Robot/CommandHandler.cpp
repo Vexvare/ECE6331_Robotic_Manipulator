@@ -17,9 +17,32 @@
 
 // All SERIAL XYZ inputs use grid squares for X/Y and cm for Z.
 // Keep Kinematics, internal transfer planning, FK and physical geometry in cm.
+// User-facing XY coordinates follow the physical paper + makeshift lower grid.
+// Printed paper: 0.95 cm per square, down to Y=-9.
+// Y=-10 lies an approximately 2 cm physical gap below printed Y=-9;
+// subsequent negative-Y mock marks and their X ruler marks are 1 cm apart.
+// This maps grid labels to PHYSICAL centimeters, used by all FK/IK internals.
 static const float GRID_SQUARE_CM = 0.95f;
-static float gridToCm(float squares) { return squares * GRID_SQUARE_CM; }
-static float cmToGrid(float cm) { return cm / GRID_SQUARE_CM; }
+static const float MOCK_LAST_PRINTED_Y = -9.0f;
+static const float MOCK_FIRST_Y = -10.0f;
+static const float MOCK_FIRST_Y_CM = -9.0f * GRID_SQUARE_CM - 2.0f;
+static float gridYToCm(float y) {
+    if (y <= MOCK_FIRST_Y) return MOCK_FIRST_Y_CM + (y - MOCK_FIRST_Y);
+    if (y >= MOCK_LAST_PRINTED_Y) return GRID_SQUARE_CM * y;
+    // Continuous interpolation inside the nonuniform -9 to -10 gap.
+    return -9.0f * GRID_SQUARE_CM + (y + 9.0f) * 2.0f;
+}
+static float gridXToCm(float x, float gridY) {
+    return x * (gridY <= MOCK_FIRST_Y ? 1.0f : GRID_SQUARE_CM);
+}
+static float cmToGridY(float y) {
+    if (y <= MOCK_FIRST_Y_CM) return MOCK_FIRST_Y + (y - MOCK_FIRST_Y_CM);
+    if (y >= -9.0f * GRID_SQUARE_CM) return y / GRID_SQUARE_CM;
+    return -9.0f + (y + 9.0f * GRID_SQUARE_CM) / 2.0f;
+}
+static float cmToGridX(float x, float physicalY) {
+    return x / (physicalY <= MOCK_FIRST_Y_CM ? 1.0f : GRID_SQUARE_CM);
+}
 
 // Private serial input storage.
 static char serialLine[128];
@@ -592,7 +615,7 @@ static void processLine(char *input)
 
         const Pose startingPose=getCurrentPose();
         const CartesianPoint start=forwardKinematics(startingPose);
-        const float targetX=gridToCm(value[0]), targetY=gridToCm(value[1]), targetZ=value[2];
+        const float targetX=gridXToCm(value[0],value[1]), targetY=gridYToCm(value[1]), targetZ=value[2];
         const float horizontalError=hypotf(start.x-targetX,start.y-targetY);
         const float rise=targetZ-start.z;
         if(!isfinite(start.x) || !isfinite(start.y) || !isfinite(start.z) ||
@@ -721,7 +744,7 @@ static void processLine(char *input)
                 Serial.println(F("Usage: GO [x y z] or N x y z / T n / GO"));
                 return;
             }
-            previewTarget={gridToCm(v[0]),gridToCm(v[1]),v[2]};
+            previewTarget={gridXToCm(v[0],v[1]),gridYToCm(v[1]),v[2]};
             selectedPreview=-1;
             previewCount=0;
             Serial.println(F("GO: searching best-effort IK for direct XYZ..."));
@@ -820,8 +843,8 @@ static void processLine(char *input)
             Serial.println(F("Usage: AUTO [CHECK] sx sy pickupZ [dx dy dropZ]"));return;
         }
         previewCount=0;selectedPreview=-1;ikStepArmed=false;
-        runSingleAutoTransfer(gridToCm(args[0]),gridToCm(args[1]),args[2],
-                              gridToCm(args[3]),gridToCm(args[4]),args[5],dryRun);
+        runSingleAutoTransfer(gridXToCm(args[0],args[1]),gridYToCm(args[1]),args[2],
+                              gridXToCm(args[3],args[4]),gridYToCm(args[4]),args[5],dryRun);
         return;
     }
 
@@ -873,8 +896,8 @@ static void processLine(char *input)
             Serial.println(F("Usage: STACK [CHECK] sourceX sourceY count [destX destY]"));return;
         }
         previewCount=0;selectedPreview=-1;ikStepArmed=false;
-        runStackTransfer(gridToCm(args[0]),gridToCm(args[1]),(uint8_t)count,
-                         gridToCm(args[2]),gridToCm(args[3]),preflightOnly);
+        runStackTransfer(gridXToCm(args[0],args[1]),gridYToCm(args[1]),(uint8_t)count,
+                         gridXToCm(args[2],args[3]),gridYToCm(args[3]),preflightOnly);
         return;
     }
 
@@ -964,7 +987,7 @@ static void processLine(char *input)
             cursor=end;skipSpaces(cursor);
         }
         if (*cursor) {Serial.println(F("Usage: E x y z [solution 1..4]"));return;}
-        const CartesianPoint target={gridToCm(xyz[0]),gridToCm(xyz[1]),xyz[2]};
+        const CartesianPoint target={gridXToCm(xyz[0],xyz[1]),gridYToCm(xyz[1]),xyz[2]};
         if (!pointOnGraph(target)) {
             Serial.println(F("E rejected: outside graph bounds."));return;
         }
@@ -1052,7 +1075,7 @@ static void processLine(char *input)
         if(blockTransferActive()) {
             Serial.println(F("Cancel supervised B workflow first using B X."));return;
         }
-        runAutoTransfer(gridToCm(v[0]),gridToCm(v[1]),v[2],selected);
+        runAutoTransfer(gridXToCm(v[0],v[1]),gridYToCm(v[1]),v[2],selected);
         return;
     }
 
@@ -1083,7 +1106,7 @@ static void processLine(char *input)
         }
         if (valid) {skipSpaces(cursor); if (*cursor) valid=false;}
         if (!valid) {Serial.println(F("Usage: B x y z | B S | B X"));return;}
-        beginBlockTransfer(gridToCm(v[0]),gridToCm(v[1]),v[2]);
+        beginBlockTransfer(gridXToCm(v[0],v[1]),gridYToCm(v[1]),v[2]);
         return;
     }
     if (command == 'U' && !*input)
@@ -1190,7 +1213,7 @@ static void processLine(char *input)
         }
         if(valid) {skipSpaces(cursor); if(*cursor) valid=false;}
         if(!valid) {Serial.println(F("Usage: N x y z"));return;}
-        previewTarget={gridToCm(v[0]),gridToCm(v[1]),v[2]};
+        previewTarget={gridXToCm(v[0],v[1]),gridYToCm(v[1]),v[2]};
         if(!pointOnGraph(previewTarget)) {
             Serial.println(F("NOTICE: target outside marked graph; searching bounded best-effort IK anyway."));
         }
@@ -1244,8 +1267,8 @@ static void processLine(char *input)
         Serial.println(F("===== IK SOLUTION PREVIEW ====="));
         Serial.print(F("Selected candidate: "));Serial.println(number);
         Serial.print(F("Requested XY grid: "));
-        Serial.print(cmToGrid(previewTarget.x),2);Serial.print(' ');
-        Serial.println(cmToGrid(previewTarget.y),2);
+        Serial.print(cmToGridX(previewTarget.x,previewTarget.y),2);Serial.print(' ');
+        Serial.println(cmToGridY(previewTarget.y),2);
         Serial.print(F("Target XYZ physical cm: "));
         Serial.print(previewTarget.x,2);Serial.print(' ');
         Serial.print(previewTarget.y,2);Serial.print(' ');
@@ -2116,7 +2139,9 @@ void printMenu()
     Serial.println(F("STACK CHECK x y count [dx dy] - IK preflight ONLY; NO MOTION"));
     Serial.println(F("STACK x y count [dx dy] - fully automatic top-down tower transfer"));
     Serial.println(F("INPUT: all XYZ commands use X/Y = GRID SQUARES, Z = centimeters."));
-    Serial.println(F("1 printed square = 0.95 physical cm (X/Y only)."));
+    Serial.println(F("Printed grid: X/Y 0.95 cm/square through Y=-9."));
+    Serial.println(F("Below Y=-9: mock-grid X 1 cm/square;"));
+    Serial.println(F("Y=-9 to -10 gap approx 2 cm; lower Y 1 cm steps."));
     Serial.println(F("FK output and planner diagnostics remain PHYSICAL cm."));
     Serial.println(F("Example: STACK -2 14 3 -> source (-1.90,13.30 cm), drop (4.75,4.75 cm)."));
     Serial.println(F("E x y z [solution] - direct IK move, x/y grid, z cm"));

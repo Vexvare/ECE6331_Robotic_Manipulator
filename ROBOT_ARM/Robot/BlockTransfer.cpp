@@ -10,7 +10,7 @@ constexpr float DROP_X = 4.75f; // 5 printed grid squares
 constexpr float DROP_Y = 4.75f; // 5 printed grid squares
 constexpr float PAPER_X_MIN = -8.55f;
 constexpr float PAPER_X_MAX = 10.45f;
-constexpr float PAPER_Y_MIN = -8.55f;
+constexpr float PAPER_Y_MIN = -26.0f; // extends into ruler-marked mock grid
 constexpr float PAPER_Y_MAX = 16.15f;
 
 enum class Stage : uint8_t {
@@ -29,8 +29,13 @@ void printPoint(const CartesianPoint &p) {
 void promptFor(const CartesianPoint &p) {
   Serial.print(F("Target XYZ physical cm: ")); printPoint(p);
   Serial.print(F("Solve with grid XY: N "));
-  Serial.print(p.x/0.95f,2);Serial.print(' ');
-  Serial.print(p.y/0.95f,2);Serial.print(' ');
+  const bool belowMock=(p.y<=-10.55f);
+  float gridY;
+  if (belowMock) gridY=-10.0f+(p.y+10.55f);
+  else if(p.y>=-8.55f) gridY=p.y/0.95f;
+  else gridY=-9.0f+(p.y+8.55f)/2.0f;
+  Serial.print(belowMock?p.x:p.x/0.95f,2);Serial.print(' ');
+  Serial.print(gridY,2);Serial.print(' ');
   Serial.println(p.z,2);
   Serial.println(F("Then T <candidate>, V, Y; repeat V/Y only after checking clearance."));
   Serial.println(F("Use F and RULER to check actual jaw-center coordinates."));
@@ -77,7 +82,10 @@ void beginBlockTransfer(float x,float y,float z) {
     Serial.println(F("Initialize and finish previous object operations first.")); return;
   }
   CartesianPoint p={x,y,z};
-  const bool onPaper= x>=PAPER_X_MIN && x<=PAPER_X_MAX &&
+  const bool mock=(y <= -10.55f);
+  const float minX=mock ? -9.0f : PAPER_X_MIN;
+  const float maxX=mock ? 11.0f : PAPER_X_MAX;
+  const bool onPaper= x>=minX && x<=maxX &&
       y>=PAPER_Y_MIN && y<=PAPER_Y_MAX;
   // z is block center, so paper-level cube center must be >= half cube height.
   if (!isfinite(x)||!isfinite(y)||!isfinite(z)||!onPaper||
