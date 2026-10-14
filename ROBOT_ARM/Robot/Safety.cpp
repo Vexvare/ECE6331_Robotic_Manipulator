@@ -2,6 +2,7 @@
 #include "ArmController.h"
 #include "ServoController.h"
 #include "RobotConfig.h"
+#include "JointTravelLimits.h"
 #include <math.h>
 
 // IMPORTANT: geometricCollision() remains a placeholder, not a functioning
@@ -49,7 +50,7 @@ bool poseWithinJointLimits(
 
 
         if (
-            angle < CAL[i].minDeg ||
+            angle < safeJointMinDeg(i) ||
             angle > CAL[i].maxDeg
         )
         {
@@ -62,7 +63,7 @@ bool poseWithinJointLimits(
                 Serial.print(angle, 1);
 
                 Serial.print(F(" outside ["));
-                Serial.print(CAL[i].minDeg, 1);
+                Serial.print(safeJointMinDeg(i), 1);
 
                 Serial.print(F(", "));
                 Serial.print(CAL[i].maxDeg, 1);

@@ -2,6 +2,7 @@
 #include "ServoController.h"
 #include "ArmController.h"
 #include "Safety.h"
+#include "JointTravelLimits.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -554,7 +555,7 @@ bool moveJointToAngle(
 
     if (
         !isfinite(degrees) ||
-        degrees < CAL[joint].minDeg ||
+        degrees < safeJointMinDeg(joint) ||
         degrees > CAL[joint].maxDeg
     )
     {
