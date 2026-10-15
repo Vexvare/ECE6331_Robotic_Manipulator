@@ -17,14 +17,20 @@
 // All measured Z untouched.
 // Measurement method for individual rows is documented below and in the audit.
 //
-// Experimental, bounded nonlinear DH refit (offline robust least-squares):
-// four servo zero offsets, base-frame shift, and effective link lengths.
-// Effective lengths differ <=0.7 cm from the supplied DH table, which may
-// reflect tool-point or model mismatch, not literal link-length changes.
-// On one held-out split, DH+local correction mean XYZ error improved only
-// ~2.39 cm to ~2.28 cm. This is NOT a guarantee of physical accuracy.
-// Local anchors remain essential. Calibration contains contradictory old
-// sweeps (especially near source); IK residual is not actual error.
+// Offline calibration revision: a single constrained standard-DH refit was
+// validated and FAILED to reproduce both elbow families accurately.
+// Instead a DH-informed global trigonometric model was fitted robustly to 73
+// real XYZ measurements (69 older anchors plus four newer GO observations),
+// with two extra Z-only observations. The model is continuous and shared
+// across both IK elbow families; its coefficients are not literal link lengths.
+// Local residual anchors preserve validated poses and source lifting behavior.
+// In a small, out-of-sample cross-validation study, the hybrid model reduced
+// average held-out XYZ error, but its errors remain centimeters; no collision
+// model or encoder feedback exists. The observed 30cm reach lacks a Q pose
+// and therefore cannot be a pointwise fitting observation.
+// Experimental GLOBAL model is enabled for now. See flag below for rollback.
+// Historical anchors contain some contradictory/outlier readings.
+
 //
 static const float SIGN[4] = {1.0f, 1.0f, -1.0f, -1.0f};
 static const float OFFSET_DEG[4] = {-2.546f, 20.724f, -127.845f, 167.088f};
@@ -70,6 +76,57 @@ CartesianPoint rawForwardKinematics(const Pose &pose) {
     CartesianPoint p={t.m[0][3]+GRAPH_SHIFT[0],t.m[1][3]+GRAPH_SHIFT[1],t.m[2][3]+GRAPH_SHIFT[2]};
     return p;
 }
+// ===================================================================
+// GLOBAL PHYSICAL-CENTIMETER MODEL: offline robust regression.
+// Fitted simultaneously to both elbow configurations; no lookup targets
+// are used as measurements. It retains the trigonometric structure of
+// standard-DH planar reach and height with additional smooth harmonics.
+// This is an empirical correction to DH, NOT identified literal DH geometry.
+// Trial switch: change to 0 to return to the previous DH-baseline behavior.
+#define USE_GLOBAL_FK 1
+
+static const float G_BX = -4.65498219f;
+static const float G_BY = -4.85581861f;
+static const float G_BASE_OFFSET = -2.89898026f;
+static const float G_SHOULDER_SCALE = 1.40000000f;
+static const float G_ELBOW_SCALE = -0.81082525f;
+static const float G_WRIST_SCALE = -1.07590747f;
+static const float GLOBAL_COEFF[13][2] PROGMEM = {
+    {-1.32599589f, +45.45253085f},
+    {-4.50016233f, -11.31833582f},
+    {-16.43461687f, +28.63592747f},
+    {-0.64813888f, +15.66897526f},
+    {+14.06380467f, -17.04367511f},
+    {+0.19455365f, -6.65664894f},
+    {+3.51395398f, -16.08716488f},
+    {+26.45453226f, -6.61155973f},
+    {-9.68492698f, -11.52768801f},
+    {+17.24340492f, +19.45560753f},
+    {+0.99329661f, -17.83687787f},
+    {-4.15390843f, +6.45771597f},
+    {-0.55372968f, +20.46661025f},
+};
+static CartesianPoint globalForwardKinematics(const Pose &pose) {
+    const float sh=pose.deg[J_SHOULDER]*G_SHOULDER_SCALE*DEG_TO_RAD_F;
+    const float el=pose.deg[J_ELBOW]*G_ELBOW_SCALE*DEG_TO_RAD_F;
+    const float wr=pose.deg[J_WRIST_YAW]*G_WRIST_SCALE*DEG_TO_RAD_F;
+    const float se=sh+el, sew=se+wr, sw=sh+wr;
+    const float terms[13]={1.0f,
+        cosf(sh),sinf(sh),cosf(se),sinf(se),cosf(sew),sinf(sew),
+        cosf(el),sinf(el),cosf(wr),sinf(wr),cosf(sw),sinf(sw)};
+    float reach=0.0f,height=0.0f;
+    for(uint8_t k=0;k<13;k++) {
+        const float cr=pgm_read_float(&GLOBAL_COEFF[k][0]);
+        const float cz=pgm_read_float(&GLOBAL_COEFF[k][1]);
+        reach+=cr*terms[k];
+        height+=cz*terms[k];
+    }
+    const float bearing=(pose.deg[J_BASE]+G_BASE_OFFSET)*DEG_TO_RAD_F;
+    CartesianPoint out={G_BX+reach*cosf(bearing),
+                        G_BY+reach*sinf(bearing),height};
+    return out;
+}
+
 // Local empirical residual correction. All positions now use real
 // physical centimeters relative to the robot corner and jaw center.
 // IMPORTANT: these local corrections do not validate the geometry in-between
@@ -84,6 +141,11 @@ CartesianPoint rawForwardKinematics(const Pose &pose) {
 // This table provides LOCAL measurements, not a globally validated robot model.
 struct CalibrationAnchor { float q[5]; float xyz[3]; };
 static const CalibrationAnchor ANCHORS[] PROGMEM = {
+    // Oct 14: newer physical GO observations (grid XY, physical Z).
+    {{47.100f,6.000f,-50.800f,-94.100f,-7.200f},{7.600f,6.650f,17.000f}}, // GO_5_5_15_T1 actual GRID(8,7),Z17
+    {{44.200f,-2.400f,24.100f,-123.600f,-7.200f},{3.800f,2.850f,23.500f}}, // GO_5_5_15_T2 actual GRID(4,3),Z23.5
+    {{-15.300f,-36.500f,-61.400f,-110.000f,-7.200f},{5.225f,-8.550f,4.500f}}, // GO_5_-5_5_T1 actual printed GRID(5.5,-9),Z4.5
+    {{-17.000f,-54.300f,0.000f,-125.000f,-7.200f},{10.000f,-10.550f,6.000f}}, // GO_5_-5_5_T2 actual mock-grid (10,-10),Z6
     // October 14: physically measured positive-elbow poses. X/Y were
     // counted on 0.95 cm grid squares; Z measured directly in centimeters.
     // Original TARGETS differed from these positions; do NOT use targets
@@ -162,83 +224,160 @@ static const CalibrationAnchor ANCHORS[] PROGMEM = {
     {{-30.700f,-43.900f,-55.000f,-101.900f,-7.200f},{7.500f,-13.550f,2.500f}}, // PHYSICAL_GO_7_-7_3 (ruler/outside graph) | RULER
     {{90.000f,-21.900f,-51.700f,-85.200f,-7.200f},{-0.950f,14.725f,9.500f}}, // PHYSICAL_GO_SOURCE_T3 (approx grid) | GRID
 };
-// Precomputed (measured XYZ - raw DH XYZ) for each anchor, in centimeters.
-// Keeping residuals in program flash saves four DH matrix calculations per
-// forward-kinematics evaluation. Generated offline with rawForwardKinematics()
-// against the SAME fitted DH parameters above and the ANCHORS table.
-// Recalculate these values if ANCHORS, SIGN, OFFSET_DEG, lengths or shifts change.
-static const float ANCHOR_DH_RESIDUAL[][3] PROGMEM = {
-    {+0.30419350f,+0.46135464f,+9.90678263f}, // new positive-elbow physical anchor 1
-    {+11.35622683f,+14.23118367f,+21.98973179f}, // new positive-elbow physical anchor 2
-    {-0.75214469f,+1.51407433f,+10.40165520f},
-    {-0.88803905f,+2.19931126f,-0.90010929f},
-    {-0.46639538f,-3.12381935f,-2.19577694f},
-    {-0.64199829f,-2.22183800f,-2.10565758f},
-    {+0.95440865f,+0.10743332f,-0.93330383f},
-    {-0.62413931f,-1.94227648f,-1.47580051f},
-    {-0.68494904f,+2.06564236f,-1.13550568f},
-    {-0.36319232f,+3.14514732f,+0.78103733f},
-    {+0.01887023f,+3.49229813f,+3.44142056f},
-    {+0.27888966f,-0.13259363f,-0.16640472f},
-    {+0.59002686f,-0.50835562f,-0.33678722f},
-    {+0.53084373f,-1.27011061f,-0.14697933f},
-    {+0.51548958f,-1.28301859f,-0.49357224f},
-    {+0.40583038f,-1.45087337f,-1.29337597f},
-    {+1.00583267f,+0.07921553f,-0.47230530f},
-    {+0.89607334f,+0.06260395f,+1.22035408f},
-    {+1.06532192f,+0.28055859f,+2.14353752f},
-    {+1.58624363f,-0.78216505f,-1.51379490f},
-    {-0.40958834f,-0.93839550f,-2.31917763f},
-    {+0.66367054f,-0.05711365f,+0.18841934f},
-    {+0.38882256f,-0.66650009f,-0.90143681f},
-    {+2.20108032f,+0.54159451f,+1.16033840f},
-    {+0.03540182f,-0.24061680f,-0.51488686f},
-    {+1.74018574f,-0.57513046f,-0.16640472f},
-    {-0.23076200f,+0.85556984f,-0.66640472f},
-    {+2.12411690f,-2.18759131f,-0.16640472f},
-    {-0.44544935f,+0.29593658f,-0.16640472f},
-    {+1.20915031f,-0.88239193f,+0.58639622f},
-    {+0.29862642f,+0.06268024f,-1.27768421f},
-    {+0.10213757f,+0.67290020f,+2.19227219f},
-    {+2.24838352f,-1.59467244f,-0.08575439f},
-    {-0.11737442f,-0.86507273f,-1.36872101f},
-    {-0.88200372f,+1.78148079f,-1.13550568f},
-    {-1.67714643f,-0.18072987f,-3.45634365f},
-    {-1.58048356f,+0.13771057f,-5.77977276f},
-    {-1.57195568f,-0.26729012f,-5.31399155f},
-    {-1.22082150f,+0.61598396f,-3.41230106f},
-    {-1.94058537f,-0.81917000f,-5.02855682f},
-    {-1.32979572f,-0.75350761f,-4.61998940f},
-    {-2.42201591f,+1.71287155f,+9.55165577f},
-    {-0.88177395f,+1.91375065f,+9.55165577f},
-    {-0.19590282f,+2.18093014f,+8.73477364f},
-    {-1.29560697f,+1.42711639f,+9.81448936f},
-    {-1.21027398f,+1.17755604f,+7.97766638f},
-    {-1.23790169f,+1.90077877f,+10.63562012f},
-    {-1.25148153f,+0.36431122f,+8.32020950f},
-    {-0.69619215f,+3.39835072f,+10.87780762f},
-    {-0.82038093f,-8.44727974f,-0.66640472f},
-    {+1.12130928f,-6.89747601f,-0.66640472f},
-    {-2.30265999f,-3.98136663f,-0.66640472f},
-    {+0.22147465f,-0.60869074f,-0.66640472f},
-    {-1.53353500f,+0.30835438f,-1.16640472f},
-    {+0.05230904f,-1.27308130f,-0.87045383f},
-    {+3.21658802f,+1.86214924f,+2.91253948f},
-    {+3.29647017f,+3.16934419f,+8.12612915f},
-    {-2.27788854f,-2.69405150f,-6.59771633f},
-    {+0.78544998f,-0.65672445f,-1.14112759f},
-    {+1.87543774f,+2.18817902f,+16.75692749f},
-    {-1.73231125f,+0.57258940f,+38.40438843f},
-    {-10.98863220f,-8.12985325f,+40.32289886f},
-    {-0.20091581f,-0.79659706f,+1.10114574f},
-    {+2.18376541f,+1.00491714f,+5.96225548f},
-    {-1.34623909f,+0.19651031f,+36.93507004f},
-    {+2.31407547f,+3.63658905f,+60.04677582f},
-    {+2.24834919f,+0.29056358f,-0.09023666f},
-    {+1.07418633f,-5.48751431f,-1.61885357f},
-    {+1.21793318f,+1.89995289f,+0.98140812f},
+// Measured residual corrections relative to the global harmonic baseline,
+// NOT the raw DH diagnostic. Regenerate these if GLOBAL_COEFF or ANCHORS change.
+static const float ANCHOR_GLOBAL_RESIDUAL[][3] PROGMEM = {
+    {+1.0217043f, +0.5815442f, +0.1588802f},
+    {-0.3135514f, +0.0021971f, -0.1764314f},
+    {-0.5346797f, -0.2702202f, +0.3245707f},
+    {+0.3033194f, -0.4992409f, +0.0865832f},
+    {+0.6326555f, +0.8756567f, +0.3103037f},
+    {+0.5061327f, +0.0684965f, +0.1808114f},
+    {+0.3527231f, -0.5993956f, +0.8652577f},
+    {+0.0184870f, +0.7286650f, +0.2695082f},
+    {-0.2969772f, -0.4968702f, -0.1614479f},
+    {+0.1723843f, -0.4475609f, +0.3194493f},
+    {-0.0404049f, +0.2831542f, +0.0853031f},
+    {+0.5049201f, +0.2833166f, +1.0964981f},
+    {+0.5674749f, +1.0772407f, +0.9469464f},
+    {+0.8783245f, +0.9126748f, +0.6956904f},
+    {+1.3248603f, +0.0225310f, +0.5905650f},
+    {-1.0911987f, +0.1921039f, +0.2857661f},
+    {-0.4267289f, +0.1114104f, +0.1564463f},
+    {+0.2024029f, -0.0782554f, -0.0512186f},
+    {-0.1524990f, -0.3729113f, -0.1164509f},
+    {+0.8138394f, +0.3487542f, -0.3106483f},
+    {-0.7180836f, +0.1075143f, -0.2080576f},
+    {-0.7304819f, +0.1778538f, +0.2982216f},
+    {-0.7826356f, +0.2151865f, -0.2474259f},
+    {+0.5072651f, -0.2195117f, +0.2102654f},
+    {-1.1633361f, -0.1096873f, +0.5670928f},
+    {-0.7331375f, +0.2562821f, -0.0405320f},
+    {-0.9709264f, -0.3443068f, -0.0198753f},
+    {+0.7626557f, +0.8310311f, +0.0041047f},
+    {-1.3317488f, +0.0642225f, +0.5408317f},
+    {-0.0213629f, +0.3434059f, +0.2857661f},
+    {-1.1122195f, +0.6634286f, -0.2142339f},
+    {+0.0801751f, -0.6162622f, +0.2857661f},
+    {-0.7559500f, -0.3203450f, +0.2857661f},
+    {-0.4631408f, +0.0914098f, -0.3222738f},
+    {-0.6308066f, -0.1938882f, +0.2093016f},
+    {-0.4051985f, -0.2587762f, +0.3630429f},
+    {-0.2281632f, -0.1895616f, +0.5491282f},
+    {-0.8773962f, -0.0247543f, -0.1137342f},
+    {+0.0373028f, +0.8578837f, +0.9469464f},
+    {-0.3689907f, -0.7170915f, -1.1125485f},
+    {-0.3786822f, -1.2677561f, -4.0991209f},
+    {-0.2565430f, -0.7891762f, -2.2896531f},
+    {-0.0237167f, -0.7799045f, -2.3875610f},
+    {-0.6764462f, -1.7840176f, -3.0086357f},
+    {-0.0888370f, -1.7633198f, -2.7084995f},
+    {-1.7477602f, -0.3186557f, +0.0152577f},
+    {+0.5192553f, -0.2338525f, +0.0152577f},
+    {+0.7352319f, -1.3215045f, -1.3780225f},
+    {-0.0247348f, +0.6371469f, +0.7017426f},
+    {-0.1093841f, -0.9737375f, -0.5428768f},
+    {-0.1241372f, -0.1389195f, +0.0572044f},
+    {-0.0681961f, -1.1271693f, -0.2269482f},
+    {+0.2408429f, -0.0478803f, -0.5769818f},
+    {+0.9511326f, -1.5084816f, -0.2142339f},
+    {+0.2834720f, -0.9495085f, -0.2142339f},
+    {-4.5440548f, -0.8232087f, -0.2142339f},
+    {-1.0396907f, -0.4156916f, -0.2142339f},
+    {-0.3584231f, -0.8606295f, -0.7142339f},
+    {-0.7126138f, -0.4435775f, -0.4444674f},
+    {-0.2748938f, +0.3948378f, +0.3134355f},
+    {-2.5022358f, -0.2889010f, -0.4785953f},
+    {+3.4382481f, +3.4512631f, -0.1920683f},
+    {-0.1674963f, +0.0090042f, +1.0613650f},
+    {-0.4101326f, +1.7724512f, -0.8123280f},
+    {-0.5311219f, +3.0233067f, +1.3143863f},
+    {-2.3394100f, +0.4473559f, -0.4311514f},
+    {-1.8768067f, -0.8002740f, -0.4722886f},
+    {+0.5259383f, +1.1437592f, +0.1797530f},
+    {-4.1029890f, -0.5296355f, +0.7896699f},
+    {-0.7677068f, +2.5604536f, -0.0871678f},
+    {+2.3001475f, +0.3526044f, -0.8789925f},
+    {+0.6952888f, -1.0806733f, -0.0007400f},
+    {+2.6994072f, -0.2765189f, +0.5217164f},
 };
-static_assert(sizeof(ANCHOR_DH_RESIDUAL)/sizeof(ANCHOR_DH_RESIDUAL[0]) ==
+// Old raw-DH residuals retained for one-line rollback of USE_GLOBAL_FK.
+static const float ANCHOR_RAW_DH_RESIDUAL[][3] PROGMEM = {
+    {+4.4254101f, +2.7381251f, +3.2969175f},
+    {-0.4695042f, -1.4655417f, +9.8063374f},
+    {+0.4505004f, -4.1056918f, -0.5907464f},
+    {+2.0722395f, -4.7348196f, +1.9743068f},
+    {+0.3041935f, +0.4613546f, +9.9067826f},
+    {+11.3562268f, +14.2311837f, +21.9897318f},
+    {-0.7521447f, +1.5140743f, +10.4016552f},
+    {-0.8880391f, +2.1993113f, -0.9001093f},
+    {-0.4663954f, -3.1238194f, -2.1957769f},
+    {-0.6419983f, -2.2218380f, -2.1056576f},
+    {+0.9544086f, +0.1074333f, -0.9333038f},
+    {-0.6241393f, -1.9422765f, -1.4758005f},
+    {-0.6849490f, +2.0656424f, -1.1355057f},
+    {-0.3631923f, +3.1451473f, +0.7810373f},
+    {+0.0188702f, +3.4922981f, +3.4414206f},
+    {+0.2788897f, -0.1325936f, -0.1664047f},
+    {+0.5900269f, -0.5083556f, -0.3367872f},
+    {+0.5308437f, -1.2701106f, -0.1469793f},
+    {+0.5154896f, -1.2830186f, -0.4935722f},
+    {+0.4058304f, -1.4508734f, -1.2933760f},
+    {+1.0058327f, +0.0792155f, -0.4723053f},
+    {+0.8960733f, +0.0626040f, +1.2203541f},
+    {+1.0653219f, +0.2805586f, +2.1435375f},
+    {+1.5862436f, -0.7821651f, -1.5137949f},
+    {-0.4095883f, -0.9383955f, -2.3191776f},
+    {+0.6636705f, -0.0571137f, +0.1884193f},
+    {+0.3888226f, -0.6665001f, -0.9014368f},
+    {+2.2010803f, +0.5415945f, +1.1603384f},
+    {+0.0354018f, -0.2406168f, -0.5148869f},
+    {+1.7401857f, -0.5751305f, -0.1664047f},
+    {-0.2307620f, +0.8555698f, -0.6664047f},
+    {+2.1241169f, -2.1875913f, -0.1664047f},
+    {-0.4454494f, +0.2959366f, -0.1664047f},
+    {+1.2091503f, -0.8823919f, +0.5863962f},
+    {+0.2986264f, +0.0626802f, -1.2776842f},
+    {+0.1021376f, +0.6729002f, +2.1922722f},
+    {+2.2483835f, -1.5946724f, -0.0857544f},
+    {-0.1173744f, -0.8650727f, -1.3687210f},
+    {-0.8820037f, +1.7814808f, -1.1355057f},
+    {-1.6771464f, -0.1807299f, -3.4563436f},
+    {-1.5804836f, +0.1377106f, -5.7797728f},
+    {-1.5719557f, -0.2672901f, -5.3139915f},
+    {-1.2208215f, +0.6159840f, -3.4123011f},
+    {-1.9405854f, -0.8191700f, -5.0285568f},
+    {-1.3297957f, -0.7535076f, -4.6199894f},
+    {-2.4220159f, +1.7128716f, +9.5516558f},
+    {-0.8817740f, +1.9137507f, +9.5516558f},
+    {-0.1959028f, +2.1809301f, +8.7347736f},
+    {-1.2956070f, +1.4271164f, +9.8144894f},
+    {-1.2102740f, +1.1775560f, +7.9776664f},
+    {-1.2379017f, +1.9007788f, +10.6356201f},
+    {-1.2514815f, +0.3643112f, +8.3202095f},
+    {-0.6961922f, +3.3983507f, +10.8778076f},
+    {-0.8203809f, -8.4472797f, -0.6664047f},
+    {+1.1213093f, -6.8974760f, -0.6664047f},
+    {-2.3026600f, -3.9813666f, -0.6664047f},
+    {+0.2214746f, -0.6086907f, -0.6664047f},
+    {-1.5335350f, +0.3083544f, -1.1664047f},
+    {+0.0523090f, -1.2730813f, -0.8704538f},
+    {+3.2165880f, +1.8621492f, +2.9125395f},
+    {+3.2964702f, +3.1693442f, +8.1261292f},
+    {-2.2778885f, -2.6940515f, -6.5977163f},
+    {+0.7854500f, -0.6567245f, -1.1411276f},
+    {+1.8754377f, +2.1881790f, +16.7569275f},
+    {-1.7323112f, +0.5725894f, +38.4043884f},
+    {-10.9886322f, -8.1298533f, +40.3228989f},
+    {-0.2009158f, -0.7965971f, +1.1011457f},
+    {+2.1837654f, +1.0049171f, +5.9622555f},
+    {-1.3462391f, +0.1965103f, +36.9350700f},
+    {+2.3140755f, +3.6365890f, +60.0467758f},
+    {+2.2483492f, +0.2905636f, -0.0902367f},
+    {+1.0741863f, -5.4875143f, -1.6188536f},
+    {+1.2179332f, +1.8999529f, +0.9814081f},
+};
+static_assert(sizeof(ANCHOR_GLOBAL_RESIDUAL)/sizeof(ANCHOR_GLOBAL_RESIDUAL[0]) ==
               sizeof(ANCHORS)/sizeof(ANCHORS[0]), "anchor residual mismatch");
 static const uint8_t ANCHOR_COUNT = sizeof(ANCHORS)/sizeof(ANCHORS[0]);
 static const float ANCHOR_SIGMA_DEG = 9.0f;
@@ -320,7 +459,8 @@ static float sourceCorridor(const Pose &q, CartesianPoint &estimate) {
 }
 
 CartesianPoint forwardKinematics(const Pose &pose) {
-    CartesianPoint p = rawForwardKinematics(pose);
+    CartesianPoint p = USE_GLOBAL_FK ? globalForwardKinematics(pose)
+                                      : rawForwardKinematics(pose);
     // Pick nearest four measured configurations in joint space. Restrict the
     // correction to a measured neighborhood; do not extrapolate to arbitrary poses.
     float bestDist[4] = {1e20f,1e20f,1e20f,1e20f};
@@ -334,14 +474,23 @@ CartesianPoint forwardKinematics(const Pose &pose) {
     }
     CalibrationAnchor nearest=loadAnchor(bestIdx[0]);
     if (bestDist[0]<0.0001f) return {nearest.xyz[0],nearest.xyz[1],nearest.xyz[2]};
-    // Do not correct outside roughly 20 degrees of a tested configuration.
+    // Keep the original physical DH reach in uncalibrated extended poses.
+    // The observed 30 cm tip-down max reach has no recorded Q angles, and
+    // the purely empirical global model underestimates reach in that region.
+    // Therefore DO NOT extrapolate its limited high-positive-wrist data.
+    if (USE_GLOBAL_FK && pose.deg[J_WRIST_YAW]>-20.0f &&
+        bestDist[0]>634.0f) p=rawForwardKinematics(pose);
+    // Do not apply local anchors outside about 20 commanded degrees.
     if (bestDist[0]>400.0f) return p;
     float sum=0,dx=0,dy=0,dz=0;
     for(uint8_t i=0;i<4;i++) {
         float w=expf(-0.5f*bestDist[i]/(ANCHOR_SIGMA_DEG*ANCHOR_SIGMA_DEG));
         if (w<0.0005f) continue;
         float correction[3];
-        memcpy_P(correction, ANCHOR_DH_RESIDUAL[bestIdx[i]], sizeof(correction));
+        if (USE_GLOBAL_FK)
+            memcpy_P(correction, ANCHOR_GLOBAL_RESIDUAL[bestIdx[i]], sizeof(correction));
+        else
+            memcpy_P(correction, ANCHOR_RAW_DH_RESIDUAL[bestIdx[i]], sizeof(correction));
         sum+=w; dx+=w*correction[0];
         dy+=w*correction[1];
         dz+=w*correction[2];
@@ -379,16 +528,18 @@ ToolAxis predictedToolAxis(const Pose &pose) {
     return axis;
 }
 bool pointOnGraph(const CartesianPoint &p) {
-    // The physical workspace includes printed graph paper plus the ruler-marked
-    // extension below printed Y=-9. Bounds describe the *measurement area*,
-    // not the robot's reachable workspace (IK and servo limits are separate).
-    const bool mock = p.y <= -10.55f;
-    const float minX = mock ? -9.0f : -8.55f;
-    const float maxX = mock ? 11.0f : 10.45f;
-    return isfinite(p.x)&&isfinite(p.y)&&isfinite(p.z)&&
-           p.x>=minX && p.x<=maxX &&
-           p.y>=-26.0f && p.y<=16.15f && p.z>=0.0f;
+    // Legacy name retained for API compatibility. This checks a deliberately
+    // generous coarse PHYSICAL search envelope, not the printed paper edges.
+    // A ruler measurement showed about 30 cm positive X reach at Z=0 with
+    // the jaw pointing down. Measured base center is near (-4.275,-4.275).
+    // 39 cm radial / 45 cm vertical are generous numerical search bounds,
+    // NOT certified mechanical reachability or collision safety.
+    if(!isfinite(p.x)||!isfinite(p.y)||!isfinite(p.z)||
+       p.z<0.0f || p.z>45.0f) return false;
+    const float dx=p.x+4.275f, dy=p.y+4.275f;
+    return dx*dx+dy*dy<=39.0f*39.0f;
 }
+
 static float distanceTo(const Pose &q,const CartesianPoint &target) {
     CartesianPoint a=forwardKinematics(q);
     float dx=a.x-target.x,dy=a.y-target.y,dz=a.z-target.z;
