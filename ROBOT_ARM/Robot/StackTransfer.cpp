@@ -370,3 +370,10 @@ bool runStackTransfer(float sourceX,float sourceY,uint8_t cubeCount,
      F("STACK finished all cube transfer attempts. Physical stacking unverified."));
   return true;
 }
+
+// One shared workspace for mutually exclusive command planners on the Mega.
+// No ownership transfer; do not call STACK while DEMO is running.
+Pose *stackTransferDemoWorkspace(uint8_t &capacity) {
+  capacity = MAX_PATH_POSES;
+  return path;
+}

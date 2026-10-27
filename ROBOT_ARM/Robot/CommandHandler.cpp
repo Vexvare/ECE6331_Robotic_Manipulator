@@ -14,6 +14,7 @@
 #include "BlockTransfer.h"
 #include "AutoTransfer.h"
 #include "StackTransfer.h"
+#include "DemoSequence.h"
 
 // All SERIAL XYZ inputs use grid squares for X/Y and cm for Z.
 // Keep Kinematics, internal transfer planning, FK and physical geometry in cm.
@@ -707,6 +708,38 @@ static void processLine(char *input)
         Serial.print(estimate.y,2);Serial.print(' ');
         Serial.println(estimate.z,2);
         Serial.println(F("Measure ACTUAL jaw center; model does not sense position."));
+        return;
+    }
+
+    // One-command five-object showcase; T1/T2 refer to elbow branches.
+    // DE MO? (use DEMO CHECK 1, DEMO CHECK 2, DEMO 1, DEMO 2)
+    if ((strncmp(input,"DEMO",4)==0 || strncmp(input,"demo",4)==0) &&
+        (input[4]=='\0' || input[4]==' ' || input[4]=='\t')) {
+        char *cursor=input+4;
+        skipSpaces(cursor);
+        bool checkOnly=false;
+        if ((strncmp(cursor,"CHECK",5)==0 || strncmp(cursor,"check",5)==0) &&
+            (cursor[5]=='\0'||cursor[5]==' '||cursor[5]=='\t')) {
+            cursor+=5;
+            skipSpaces(cursor);
+            checkOnly=true;
+        }
+        if(autoTransferActive() || blockTransferActive()) {
+            Serial.println(F("DEMO refused: another transfer workflow is active."));return;
+        }
+        char *end=cursor;
+        const long branch=strtol(cursor,&end,10);
+        if(end==cursor || branch<1 || branch>2) {
+            Serial.println(F("Usage: DEMO [CHECK] 1 or DEMO [CHECK] 2"));return;
+        }
+        cursor=end;skipSpaces(cursor);
+        if(*cursor) {
+            Serial.println(F("Usage: DEMO [CHECK] 1 or DEMO [CHECK] 2"));return;
+        }
+        previewCount=0;
+        selectedPreview=-1;
+        ikStepArmed=false;
+        runFiveObjectDemo((uint8_t)branch,checkOnly);
         return;
     }
 
@@ -1568,9 +1601,15 @@ static void processLine(char *input)
             angle > CAL[jointIndex].maxDeg
         )
         {
-            Serial.println(
-                F("Angle outside joint limits.")
-            );
+            Serial.print(F("Angle outside joint limits for "));
+            Serial.print(JOINT_NAME[jointIndex]);
+            Serial.print(F(": requested "));
+            Serial.print(angle, 1);
+            Serial.print(F(" deg, permitted "));
+            Serial.print(safeJointMinDeg(jointIndex), 1);
+            Serial.print(F(" .. "));
+            Serial.print(CAL[jointIndex].maxDeg, 1);
+            Serial.println(F(" deg."));
 
             return;
         }
@@ -2138,6 +2177,8 @@ void printMenu()
     Serial.println(F("Z x y z [solution] - supervised transfer; x/y grid, z cm"));
     Serial.println(F("STACK CHECK x y count [dx dy] - IK preflight ONLY; NO MOTION"));
     Serial.println(F("STACK x y count [dx dy] - fully automatic top-down tower transfer"));
+    Serial.println(F("DEMO CHECK 1/2 - no-motion five-object IK/path preflight"));
+    Serial.println(F("DEMO 1/2 - execute 5 objects in elbow-up / elbow-down family"));
     Serial.println(F("INPUT: all XYZ commands use X/Y = GRID SQUARES, Z = centimeters."));
     Serial.println(F("Printed grid: X/Y 0.95 cm/square through Y=-9."));
     Serial.println(F("Below Y=-9: mock-grid X 1 cm/square;"));
@@ -2358,29 +2399,18 @@ void printMenu()
     Serial.println();
 
 
-    Serial.println(
-        F("Joint bounds:")
-    );
-
-    Serial.println(
-        F("  Base:       -90 .. +90")
-    );
-
-    Serial.println(
-        F("  Shoulder:   -90 .. +90")
-    );
-
-    Serial.println(
-        F("  Elbow:     -110 .. +135 (trial guard)")
-    );
-
-    Serial.println(
-        F("  Wrist yaw: -125 .. +125")
-    );
-
-    Serial.println(
-        F("  Wrist roll: -90 .. 0")
-    );
+    // Display the SAME live limits enforced by the J command,
+    // rather than stale hard-coded bounds.
+    Serial.println(F("Joint bounds (configured operating limits):"));
+    for (uint8_t i = 0; i < JOINT_COUNT; ++i)
+    {
+        Serial.print(F("  "));
+        Serial.print(JOINT_NAME[i]);
+        Serial.print(F(": "));
+        Serial.print(safeJointMinDeg(i), 1);
+        Serial.print(F(" .. "));
+        Serial.println(CAL[i].maxDeg, 1);
+    }
 
 
     Serial.println();

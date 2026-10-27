@@ -2,10 +2,8 @@
 
 #include <Arduino.h>
 
-// ==================================================================
-// DISPLAY DATA
-// ==================================================================
-
+// Display-facing snapshot of the robot state.
+// Robot control code remains independent of TFT hardware and libraries.
 constexpr uint8_t DISPLAY_JOINT_COUNT = 5;
 
 struct DisplayStatus
@@ -17,13 +15,9 @@ struct DisplayStatus
     int gripperUs;
 };
 
-// ==================================================================
-// PUBLIC DISPLAY FUNCTIONS
-// ==================================================================
-
+// Initialize the Adafruit 1.8" 128x160 ST7735 TFT once during setup().
 void initializeDisplay();
 
-void serviceDisplay(
-    const DisplayStatus &status,
-    bool force = false
-);
+// Call from loop() with the latest robot state. Only changed values redraw.
+// Pass force=true after a deliberate full-dashboard reset, if necessary.
+void serviceDisplay(const DisplayStatus &status, bool force = false);

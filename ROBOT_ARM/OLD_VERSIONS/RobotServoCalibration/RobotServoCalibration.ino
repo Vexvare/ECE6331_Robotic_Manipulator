@@ -9,7 +9,7 @@ Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
 // =====================================================
 
 #define GRIPPER               15
-#define END_EFFECTOR_TWIST     1
+#define END_EFFECTOR_TWIST     14
 #define JOINT2                 2
 #define JOINT3                 3
 #define JOINT4                 4
@@ -87,7 +87,7 @@ Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
 
 #define JOINT3_MIN      400
 #define JOINT3_CENTER   1880
-#define JOINT3_MAX      2850
+#define JOINT3_MAX      3500
 
 
 // -----------------------------------------------------

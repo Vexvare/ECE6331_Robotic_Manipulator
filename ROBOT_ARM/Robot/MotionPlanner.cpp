@@ -412,9 +412,9 @@ bool movePose(const Pose &target)
     // Simulate entire path BEFORE moving.
     // --------------------------------------------------------------
 
-    Serial.print(F("Preflight trajectory: "));
-    Serial.print(actualDuration);
-    Serial.println(F(" ms"));
+    // Serial.print(F("Preflight trajectory: "));
+    // Serial.print(actualDuration);
+    // Serial.println(F(" ms"));
 
 
     if (
@@ -433,9 +433,9 @@ bool movePose(const Pose &target)
     }
 
 
-    Serial.println(
-        F("Trajectory approved.")
-    );
+    //Serial.println(
+    //    F("Trajectory approved.")
+    //);
 
 
     // --------------------------------------------------------------
@@ -531,9 +531,9 @@ bool movePose(const Pose &target)
 
     updateDisplay(true);
 
-    Serial.println(
-        F("Trajectory complete.")
-    );
+    //Serial.println(
+    //   F("Trajectory complete.")
+    //);
 
 
     return true;

@@ -82,6 +82,8 @@ static char lastText[FIELD_COUNT][TEXT_CAPACITY] = {};
 static unsigned long lastDisplayRefresh = 0;
 static bool displayReady = false;
 static bool displayNeedsFullRefresh = true;
+static bool demoSummaryVisible = false;
+static bool demoProgressVisible = false;
 
 // ==================================================================
 // RESET AND RECTANGULAR TEXT TRANSFER
@@ -185,6 +187,8 @@ static void drawStaticDashboard()
 void initializeDisplay()
 {
     displayReady = false;
+    demoSummaryVisible = false;
+    demoProgressVisible = false;
     hardwareResetDisplay();
     tft.initR(INITR_GREENTAB);
 
@@ -262,7 +266,7 @@ static void updateField(uint8_t index, const char *text, bool force)
 
 void serviceDisplay(const DisplayStatus &status, bool force)
 {
-    if (!displayReady) return;
+    if (!displayReady || demoSummaryVisible || demoProgressVisible) return;
     const unsigned long now = millis();
     if (!force && !displayNeedsFullRefresh &&
         (unsigned long)(now - lastDisplayRefresh) < DISPLAY_REFRESH_MS)
@@ -293,4 +297,63 @@ void serviceDisplay(const DisplayStatus &status, bool force)
     snprintf(buffer, sizeof(buffer), "%d us", status.gripperUs);
     updateField(GRIPPER_FIELD, buffer, force);
     displayNeedsFullRefresh = false;
+}
+
+
+// ==================================================================
+// DEMO COMPLETION PAGE
+// ==================================================================
+void showDemoSummary(uint8_t objectsAttempted,float estimatedHeightCm,uint8_t branch)
+{
+    if (!displayReady) return;
+    demoSummaryVisible=true;
+    demoProgressVisible=false;
+    tft.fillScreen(ST77XX_BLACK);
+    drawTextField(4, 9, 20, "ROBOT DEMO COMPLETE", ST77XX_CYAN);
+    char line[24];
+    snprintf(line,sizeof(line),"RUN: T%u",(unsigned)branch);
+    drawTextField(4, 40, 20, line, ST77XX_WHITE);
+    snprintf(line,sizeof(line),"OBJECTS: %u",(unsigned)objectsAttempted);
+    drawTextField(4, 59, 20, line, ST77XX_GREEN);
+    const uint16_t tenths=(uint16_t)(estimatedHeightCm*10.0f+0.5f);
+    snprintf(line,sizeof(line),"HEIGHT~ %u.%u cm",(unsigned)(tenths/10),
+             (unsigned)(tenths%10));
+    drawTextField(4, 81, 20, line, ST77XX_YELLOW);
+    drawTextField(4, 113, 20, "ESTIMATED ONLY", ST77XX_WHITE);
+    drawTextField(4, 133, 20, "NO HEIGHT SENSOR", ST77XX_WHITE);
+}
+
+void clearDemoSummary()
+{
+    if(!displayReady || (!demoSummaryVisible && !demoProgressVisible)) return;
+    demoSummaryVisible=false;
+    demoProgressVisible=false;
+    tft.fillScreen(ST77XX_BLACK);
+    memset(lastText,0,sizeof(lastText));
+    drawStaticDashboard();
+    displayNeedsFullRefresh=true;
+}
+
+
+void showDemoProgress(uint8_t objectNumber,uint8_t branch,uint8_t ikSolutions,
+                      const char *quadrantLabel)
+{
+    if(!displayReady || demoSummaryVisible) return;
+    if(!demoProgressVisible) {
+        demoProgressVisible=true;
+        tft.fillScreen(ST77XX_BLACK);
+        drawTextField(4, 8, 20, "INVERSE KINEMATICS", ST77XX_CYAN);
+        drawTextField(4, 142, 20, "AUTO DEMO IN PROGRESS", ST77XX_GREEN);
+    }
+    char line[24];
+    snprintf(line,sizeof(line),"SELECTED: T%u",(unsigned)branch);
+    drawTextField(4, 36, 20, line, ST77XX_YELLOW);
+    snprintf(line,sizeof(line),"BLOCK: %u / 5",(unsigned)objectNumber);
+    drawTextField(4, 55, 20, line, ST77XX_WHITE);
+    snprintf(line,sizeof(line),"IK SOLUTIONS: %u",(unsigned)ikSolutions);
+    drawTextField(4, 76, 20, line, ST77XX_GREEN);
+    snprintf(line,sizeof(line),"QUADRANT: %s",quadrantLabel?quadrantLabel:"?");
+    drawTextField(4, 97, 20, line, ST77XX_WHITE);
+    drawTextField(4, 117, 20, branch==1 ? "ELBOW UP" : "ELBOW DOWN",
+                  ST77XX_YELLOW);
 }

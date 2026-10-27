@@ -14,3 +14,8 @@ bool runStackTransfer(float sourceX, float sourceY, uint8_t cubeCount,
 bool runSingleAutoTransfer(float sourceX, float sourceY, float pickupZ,
                            float destinationX=4.75f, float destinationY=4.75f,
                            float dropZ=1.27f, bool preflightOnly=false);
+
+// Reuse the preallocated STACK planning buffer for DEMO, which is never run
+// concurrently with STACK. Prevents ~1400 bytes of duplicate SRAM allocation.
+struct Pose;
+Pose *stackTransferDemoWorkspace(uint8_t &capacity);
