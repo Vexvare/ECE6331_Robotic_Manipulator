@@ -1,381 +1,352 @@
 #include "DemoSequence.h"
-#include "Kinematics.h"
-#include "MotionPlanner.h"
-#include "Safety.h"
+#include "GeometricKinematics.h"
+#include "GeometricMotion.h"
+#include "RobotConfig.h"
+#include "JointTravelLimits.h"
 #include "ArmController.h"
+#include "Safety.h"
 #include "Display.h"
+#include <Arduino.h>
 #include <math.h>
 
-// Four major arm movements per block. Each movement is a smooth quintic
-// joint-space interpolation; it is NOT a straight Cartesian path.
-// 1: approach pickup from above; 2: descend to pickup; 3: lift+transfer
-// to the elevated destination; 4: descend to placement.
-// The fifth block's special figurine operation is folded into the final
-// block's pose, so it does not add a fifth arm stop.
-// TRADEOFF: diagonal lift/cross and no separate post-release retraction.
-// Without physical collision sensing, a four-move route cannot be guaranteed
-// to clear the blocks; test dry-run and watch carefully with room to abort.
-// IK is still calculated just before each movement; no full waypoint buffer.
-#if defined(__AVR__)
-extern "C" {
-  extern char __heap_start;
-  extern char *__brkval;
-}
-static int16_t demoFreeSram() {
-  char marker;
-  return (int16_t)(&marker - (__brkval ? __brkval : &__heap_start));
-}
+// Set to 1 ONLY after physically moving the source cubes to the coordinates
+// described in README. The default 0 keeps the original positions unchanged.
+#ifndef DEMO_RELOCATE_SOURCE_LAYOUT
+#define DEMO_RELOCATE_SOURCE_LAYOUT 0
 #endif
 
+// Five-block sequence driven by analytical IK (not the old regression FK/IK).
+// DEMO CHECK 1/2: calculate all 20 stops without movement.
+// DEMO 1/2:       calculate all 20 stops, then MOVE and operate gripper.
+// T1 prefers negative elbow angles; T2 prefers positive. When the preferred
+// branch is geometrically impossible, the other is used with a warning.
+// Coordinate conversion and wrist pitch are provisional and user-adjustable.
 namespace {
-struct BlockInstruction { float sx,sy,pickupZ,dx,dy,dropZ; };
-// X/Y are grid squares. Pickup/drop Z values are physical centimeters.
-static const BlockInstruction BLOCKS[5] = {
-  {-2.0f, 15.0f, 6.00f, 6.0f, 6.0f, 0.50f}, // BLOCK 1 (-2, 15, 6)       --> (6, 6, 0.5)
-  {-2.0f, 15.0f, 2.75f, 5.5f, 5.5f, 3.25f}, // BLOCK 2 (-2, 15, 2.75)    --> (5.5, 5.5, 3.25)
-  {-2.0f, 14.0f, 0.25f, 5.0f, 5.0f, 5.0f}, // BLOCK 3 (-2, 14, 0.25)    --> (5, 5, 5)
-  { 4.5f,-23.5f, 1.25f, 5.25f, 4.5f, 7.5f}, // BLOCK 4 (4.5, -23.5, 1.25) --> (5.25, 4.5, 7.0)
-  {-5.0f,-27.0f, 1.00f, 5.35f, 4.25f, 10.45f} // BLOCK 5 (-5, -27, 1)      --> (5.35, 4.25, 10.45)
+
+struct Block { float sx,sy,pickupZ,dx,dy,dropZ; };
+static const Block BLOCKS[5] = {
+  {-1.0f, 16.0f, 8.00f, 8.0f, 9.0f, 0.25f},
+  {-1.0f, 16.0f, 4.75f, 9.0f, 9.0f, 4.25f},
+  {-1.0f, 16.0f, 0.25f, 9.5f, 9.0f, 7.50f},
+  { 6.0f,-24.0f, 1.25f, 9.0f, 10.0f, 11.25f},
+  {-3.0f,-28.0f, 1.00f, 11.0f, -2.0f, 0.25f}
 };
-static const float SCALE=0.95f;
-static const float FIRST_RULER_CM=-9.0f*SCALE-2.0f; // -10.55 cm
-static const float MIN_CRUISE=10.35f;
-static const float CLEARANCE=4.0f;
-// Default = four major moves per block. If a completed block gets bumped
-// during the next diagonal departure, enable this extra destination retract.
-// IMPORTANT: enabling it adds a FIFTH move per block.
-static const bool EXTRA_RETRACT_AFTER_RELEASE=false;
-// Four arm poses per block, no redundant vertical or midpoint stops.
-// These heights still keep the destination above the growing stack.
-static const float ZERO_MOVE_CM=0.12f;
-static const float MAX_APPROX_ERROR=9.0f;
 
-// Only the CURRENT commanded (or, in CHECK, simulated) pose is retained.
-static Pose cursor;
-static uint8_t branch=1;
-static uint8_t blockIndex=0;
-static bool dryRun=false;
-static uint8_t blockArmMoves=0;
+// ================================================================
+// FIELD ADJUSTMENTS: tune these without changing the measured block map.
+// Heights are in CENTIMETERS; X/Y adjustments are GRAPH-PAPER SQUARES.
+// +Z lifts the tip away from the floor at pickup, placement and approach.
+// +X/+Y nudge ALL destination stops outwards (toward the +X/+Y corner),
+// while leaving every source coordinate untouched.
+// Initial trial values only: tune from actual tip/jaw measurements.
+// ================================================================
+static const float TIP_Z_LIFT_CM = 1.00f;        // begin 10 mm higher
+static const float DROP_X_OUT_GRID = 0.50f;     // begin 4.75 mm farther +X
+static const float DROP_Y_OUT_GRID = 0.50f;     // begin 4.75 mm farther +Y
 
-static float xCm(float x,float y) { return x*(y<=-10.0f?1.0f:SCALE); }
-static float yCm(float y) {
-  if(y<=-10.0f) return FIRST_RULER_CM+(y+10.0f);
-  if(y>=-9.0f) return y*SCALE;
-  return -9.0f*SCALE+2.0f*(y+9.0f);
-}
-static const char *quadrantShort(float x,float y) {
-  if(x==0.0f || y==0.0f) return "AXIS";
-  return x>0.0f ? (y>0.0f ? "I" : "IV") : (y>0.0f ? "II" : "III");
-}
-static const __FlashStringHelper *quadrantLong(float x,float y) {
-  if(x==0.0f || y==0.0f) return F("AXIS");
-  return x>0.0f ? (y>0.0f?F("I (+,+)"):F("IV (+,-)")) :
-                  (y>0.0f?F("II (-,+)"):F("III (-,-)"));
-}
-static void printPose(const Pose &p) {
-  for(uint8_t i=0;i<JOINT_COUNT;i++) {
-    Serial.print(p.deg[i],1);
-    if(i+1<JOINT_COUNT)Serial.print(' ');
-  }
-  Serial.println();
-}
-static void printPoint(const CartesianPoint &p) {
-  Serial.print('(');Serial.print(p.x,2);Serial.print(',');
-  Serial.print(p.y,2);Serial.print(',');Serial.print(p.z,2);Serial.print(')');
-}
+static const float GRID_CM_PER_SQUARE = 0.95f;
+static const float FIRST_RULER_CM = -9.0f*GRID_CM_PER_SQUARE-2.0f;
 
-// Picking a branch is based on the sign of the physical ELBOW servo command,
-// NOT the candidate index (the solver's order may change between points).
-// Reference pose favors a continuous joint-space branch.
-static bool choosePose(const CartesianPoint &target,const Pose &reference,
-                       Pose &selected,uint8_t &found,
-                       const char *label,bool detailed) {
-  if(!pointOnGraph(target)) {
-    Serial.print(F("DEMO STOP: XYZ outside IK search bounds: "));
-    printPoint(target);Serial.println();return false;
-  }
-  IKCandidate candidates[2] = {};
-  found = inverseKinematics(target,candidates,2);
-  if(detailed) {
-    Serial.print(F("  "));Serial.print(label);Serial.print(F(" "));
-    printPoint(target);
-    Serial.print(F(" | IK solutions found: "));Serial.println(found);
-    for(uint8_t i=0;i<found;i++) {
-      Serial.print(F("    T"));Serial.print(i+1);
-      Serial.print(candidates[i].pose.deg[J_ELBOW]<-0.1f ?
-                   F(" [UP] Q ") : F(" [DOWN] Q "));
-      printPose(candidates[i].pose);
-      Serial.print(F("      model error cm="));Serial.print(candidates[i].errorCm,2);
-      Serial.print(F(" coverage="));
-      Serial.println(localCalibrationWeight(candidates[i].pose),2);
+// OLD graph-paper coordinates of the base rotational axis (estimate from the
+// former kinematics implementation). Re-measure these for your actual setup.
+// The NEW geometric FK's base rotational axis is world (0,-10) millimeters.
+static const float BASE_ON_PAPER_X_CM = -4.275f;
+static const float BASE_ON_PAPER_Y_CM = -4.275f;
+
+// Gripper TOOL TIP height is assumed to equal the saved pickup/drop height.
+// If saved heights refer to the jaw *center* instead, they require a tool offset.
+static const float CRUISE_MIN_CM = 10.35f;
+static const float CLEARANCE_CM = 4.0f;
+static const bool EXTRA_RETRACT_AFTER_RELEASE = false;
+
+// The gripper pitch is NOT prescribed: we choose J4 from a short set of
+// practical wrist commands. For a chosen J4 angle, the 99-mm forearm and
+// 160-mm tool axis form one effective link. This gives EXACTLY TWO elbow
+// branches, rather than constraining the tool to an arbitrary world pitch.
+// Only the best candidate of each elbow sign is retained. No iterative IK.
+static const float WRIST_PRESETS_DEG[] = {
+    -95.0f, -105.0f, -85.0f, -115.0f,
+    -75.0f, -125.0f, -60.0f, 0.0f
+};
+static const float RAD = 0.01745329251994329577f;
+static const float DEG = 57.29577951308232f;
+static const float UPPER_MM = 104.0f;
+static const float FOREARM_MM = 99.0f;
+static const float TOOL_MM = 160.0f;
+static const float SHOULDER_Z_MM = 115.0f;
+static const float SHOULDER_Y_MM = -10.0f;
+static const char *const STEP_NAME[4] = {
+    "approach pickup", "descend to pickup",
+    "lift and cross", "descend to placement"
+};
+static Pose plan[20]; // 20 * sizeof(Pose) = about 400 bytes on AVR.
+
+static float sourceGridX(uint8_t b) {
+#if DEMO_RELOCATE_SOURCE_LAYOUT
+    if(b==0 || b==1 || b==2)return 3.0f;
+    if(b==4)return -4.0f;
+#endif
+    return BLOCKS[b].sx;
+}
+static float paperXcm(float x,float y) {
+    return x * (y<=-10.0f ? 1.0f : GRID_CM_PER_SQUARE);
+}
+static float paperYcm(float y) {
+    if (y<=-10.0f) return FIRST_RULER_CM+(y+10.0f);
+    if (y>=-9.0f) return GRID_CM_PER_SQUARE*y;
+    return -9.0f*GRID_CM_PER_SQUARE+2.0f*(y+9.0f);
+}
+static GeometricKinematics::Point3 worldPoint(float gridX,float gridY,float zCm) {
+    return {
+        10.0f*(paperXcm(gridX,gridY)-BASE_ON_PAPER_X_CM),
+        -10.0f+10.0f*(paperYcm(gridY)-BASE_ON_PAPER_Y_CM),
+        10.0f*zCm
+    };
+}
+static GeometricKinematics::Point3 targetFor(uint8_t block,uint8_t step) {
+    const Block &b=BLOCKS[block];
+    const float srcCruise=fmaxf(CRUISE_MIN_CM,b.pickupZ+CLEARANCE_CM);
+    const float dstCruise=fmaxf(srcCruise,b.dropZ+CLEARANCE_CM);
+
+    // Apply one common Z correction to every stop. This keeps the original
+    // approach-to-contact clearance unchanged instead of flattening the path.
+    if(step==0) return worldPoint(sourceGridX(block),b.sy,srcCruise+TIP_Z_LIFT_CM);
+    if(step==1) return worldPoint(sourceGridX(block),b.sy,b.pickupZ+TIP_Z_LIFT_CM);
+
+    // Only shift destinations: a pickup that already works must not move XY.
+    const float destinationX=b.dx+DROP_X_OUT_GRID;
+    const float destinationY=b.dy+DROP_Y_OUT_GRID;
+    if(step==2) return worldPoint(destinationX,destinationY,dstCruise+TIP_Z_LIFT_CM);
+    return worldPoint(destinationX,destinationY,b.dropZ+TIP_Z_LIFT_CM);
+}
+static void printTarget(const GeometricKinematics::Point3 &p) {
+    Serial.print(p.xMm,1);Serial.print(' ');
+    Serial.print(p.yMm,1);Serial.print(' ');
+    Serial.print(p.zMm,1);
+}
+static void printJointPose(const Pose &p) {
+    for(uint8_t j=0;j<JOINT_COUNT;++j) {
+        if(j)Serial.print(' ');
+        Serial.print(p.deg[j],1);
     }
-  }
-  int8_t best=-1;
-  float bestScore=1.0e20f;
-  for(uint8_t i=0;i<found;i++) {
-    const IKCandidate &candidate=candidates[i];
-    const bool matching = (branch==1) ?
-       (candidate.pose.deg[J_ELBOW]<-0.1f) :
-       (candidate.pose.deg[J_ELBOW]>=-0.1f);
-    if(!matching || !isfinite(candidate.errorCm) ||
-       candidate.errorCm>MAX_APPROX_ERROR ||
-       !poseWithinJointLimits(candidate.pose,false))continue;
-    float travel=0.0f;
-    for(uint8_t j=0;j<JOINT_COUNT;j++)
-      travel+=fabsf(reference.deg[j]-candidate.pose.deg[j]);
-    const float score=3.0f*candidate.errorCm+0.005f*travel;
-    if(score<bestScore){bestScore=score;best=(int8_t)i;}
-  }
-  if(best<0) {
-    Serial.print(F("DEMO STOP: no usable "));
-    Serial.print(branch==1?F("T1 elbow-UP"):F("T2 elbow-DOWN"));
-    Serial.println(F(" pose; not switching branch."));
-    return false;
-  }
-  selected=candidates[best].pose;
-  if(detailed) {
-    Serial.print(F("  Selected candidate T"));Serial.println(best+1);
-    if(candidates[best].errorCm>0.9f ||
-       localCalibrationWeight(selected)<0.20f)
-      Serial.println(F("  WARNING: approximate/uncalibrated movement target."));
-  }
-  return true;
 }
 
-// Verify the important source/destination endpoint poses for the NEXT block.
-// Does not change cursor or command motors. Intermediate waypoints are solved
-// immediately before execution; if one fails, stop rather than skipping it.
-static bool checkMajorTargets(const BlockInstruction &b,float srcZ,float dstZ) {
-  Serial.println(F("DEMO: quick preflight of four key IK targets (NO MOTION)."));
-  const float sx=xCm(b.sx,b.sy), sy=yCm(b.sy);
-  const float dx=xCm(b.dx,b.dy), dy=yCm(b.dy);
-  const CartesianPoint target[4] = {
-    {sx,sy,srcZ},{sx,sy,b.pickupZ},{dx,dy,dstZ},{dx,dy,b.dropZ}
-  };
-  const char *name[4] = {"source approach","source pickup",
-                          "destination approach","destination place"};
-  Pose previous=cursor;
-  uint8_t n=0;
-  for(uint8_t i=0;i<4;i++) {
-    Pose p={};
-    if(!choosePose(target[i],previous,p,n,name[i],true))return false;
-    previous=p;
-  }
-  return true;
+static GeometricKinematics::Limits4 configuredLimits() {
+    return {
+        {safeJointMinDeg(J_BASE),CAL[J_BASE].maxDeg},
+        {safeJointMinDeg(J_SHOULDER),CAL[J_SHOULDER].maxDeg},
+        {safeJointMinDeg(J_ELBOW),CAL[J_ELBOW].maxDeg},
+        {safeJointMinDeg(J_WRIST_YAW),CAL[J_WRIST_YAW].maxDeg}
+    };
 }
 
-// Execute a pose already solved. One IK solve is followed by one motion;
-// there is no second redundant IK search during the movement.
-static bool moveSolved(const Pose &next,uint8_t detected,
-                       const CartesianPoint &target,const char *name,
-                       const char *quad) {
-  if(!dryRun && emergencyStopRequested()) {
-    Serial.println(F("DEMO ABORT: X received."));return false;
-  }
-  if(!dryRun) {
-    showDemoProgress(blockIndex+1,branch,detected,quad);
-    Serial.print(F("DEMO MOVE "));Serial.print(name);Serial.print(' ');
-    printPoint(target);Serial.println();
-    if(!movePose(next)) {
-      Serial.println(F("DEMO STOP: motion failed or aborted."));return false;
+// For fixed wrist angle w, the elbow-to-tip vector consists of
+//    99 mm at theta2+theta3, plus 160 mm at theta2+theta3+w.
+// Combine these into an effective forearm of length L, tilted beta relative
+// to the original forearm. Standard two-link IK then has only TWO elbow
+// branches (+/- acos(D)). The physical elbow angle is delta-beta.
+// We check a SHORT set of wrist presets and retain at most ONE configuration
+// for each sign of physical J3. J5 roll is independent of tip position.
+static bool solveStep(uint8_t b, uint8_t s, const Pose &prior,
+                      uint8_t preferredBranch, Pose &out) {
+    const GeometricKinematics::Point3 target = targetFor(b,s);
+    const float dx=target.xMm;
+    const float dy=target.yMm-SHOULDER_Y_MM;
+    const float dz=target.zMm-SHOULDER_Z_MM;
+    const float planar=hypotf(dx,dy);
+    const float requiredYaw=planar<0.001f ? prior.deg[J_BASE] : atan2f(dy,dx)*DEG;
+    float yaw=requiredYaw;
+    // The forward-facing base bearing gives positive target x/y when the
+    // arm reaches forward with negative shoulder angles. The old diagnostic
+    // printed its 180-degree reverse, misleadingly reporting -97 degrees.
+    Serial.print(F("Block "));Serial.print(b+1);
+    Serial.print(' ');Serial.print(s+1);
+    Serial.print(F("/4 "));Serial.print(STEP_NAME[s]);
+    Serial.print(F(" | tip mm "));printTarget(target);
+    Serial.print(F(" | J1 bearing "));Serial.println(requiredYaw,1);
+
+    // Small bearing discrepancies (notably block 5 near -91.8 deg) can be
+    // accommodated by projecting the target onto the closest reachable base
+    // plane, provided the resulting XY miss is <= 10mm. We REPORT this miss;
+    // it is not an exact IK solution to the original target.
+    if(yaw<safeJointMinDeg(J_BASE))yaw=safeJointMinDeg(J_BASE);
+    if(yaw>CAL[J_BASE].maxDeg)yaw=CAL[J_BASE].maxDeg;
+    const float cosYaw=cosf(yaw*RAD), sinYaw=sinf(yaw*RAD);
+    const float toward=dx*cosYaw+dy*sinYaw;
+    const float lateral=-dx*sinYaw+dy*cosYaw;
+    if(fabsf(lateral)>10.0f || toward<0.0f) {
+        Serial.print(F("  BASE LIMIT: target needs J1="));
+        Serial.print(requiredYaw,1);
+        Serial.print(F(" deg; permitted ["));
+        Serial.print(safeJointMinDeg(J_BASE),1);Serial.print(F(", "));
+        Serial.print(CAL[J_BASE].maxDeg,1);Serial.println(F("] deg."));
+        Serial.print(F("  Closest allowed base bearing misses pickup XY by "));
+        Serial.print(fabsf(lateral),1);Serial.println(F(" mm."));
+        Serial.println(F("  Wrist and elbow cannot correct this sideways reach error."));
+        return false;
     }
-    cursor=getCurrentPose();
-  } else cursor=next;
-  ++blockArmMoves;
-  return true;
+    if(fabsf(lateral)>0.1f){
+        Serial.print(F("  NOTICE: base at limit: approximate XY miss "));
+        Serial.print(fabsf(lateral),1);Serial.println(F(" mm."));
+    }
+    const float radial=-toward;
+    const GeometricKinematics::Point3 projected={toward*cosYaw,
+                                                  SHOULDER_Y_MM+toward*sinYaw,
+                                                  target.zMm};
+    struct Choice { bool valid; Pose pose; float cost; };
+    Choice best[2]={}; // [0] negative elbow (T1), [1] positive elbow (T2)
+    best[0].cost=best[1].cost=1.0e30f;
+    const float presetCount=sizeof(WRIST_PRESETS_DEG)/sizeof(WRIST_PRESETS_DEG[0]);
+    for(uint8_t iw=0; iw<(uint8_t)presetCount; ++iw) {
+        const float wrist=WRIST_PRESETS_DEG[iw];
+        if (wrist<safeJointMinDeg(J_WRIST_YAW) || wrist>CAL[J_WRIST_YAW].maxDeg)
+            continue;
+        const float w=wrist*RAD;
+        const float cx=FOREARM_MM+TOOL_MM*cosf(w);
+        const float cy=TOOL_MM*sinf(w);
+        const float effective=hypotf(cx,cy);
+        const float beta=atan2f(cy,cx);
+        float D=(radial*radial+dz*dz-UPPER_MM*UPPER_MM-effective*effective)/
+                (2.0f*UPPER_MM*effective);
+        if(D < -1.000001f || D > 1.000001f)continue;
+        if(D<-1.f)D=-1.f;
+        if(D>1.f)D=1.f;
+        const float deltaAbs=acosf(D);
+        for(uint8_t branch=0;branch<2;++branch) {
+            const float delta=(branch==0?-deltaAbs:deltaAbs);
+            const float sh=atan2f(radial,dz)-
+                atan2f(effective*sinf(delta),UPPER_MM+effective*cosf(delta));
+            float shoulder=sh*DEG;
+            float elbow=(delta-beta)*DEG;
+            // Normalize to the physically calibrated +/-180 degree range.
+            while(shoulder>180.f)shoulder-=360.f;
+            while(shoulder<-180.f)shoulder+=360.f;
+            while(elbow>180.f)elbow-=360.f;
+            while(elbow<-180.f)elbow+=360.f;
+            const uint8_t sign=(elbow<-0.01f ? 0 : 1);
+            Pose p=prior;
+            p.deg[J_BASE]=yaw;
+            p.deg[J_SHOULDER]=shoulder;
+            p.deg[J_ELBOW]=elbow;
+            p.deg[J_WRIST_YAW]=wrist;
+            if(b==4 && s>=2)p.deg[J_WRIST_ROLL]=-90.0f;
+            if(!poseWithinJointLimits(p,false))continue;
+            const GeometricKinematics::Angles4 q={yaw,shoulder,elbow,wrist};
+            const GeometricKinematics::Point3 actual=GeometricKinematics::forwardTip(q);
+            const float ex=actual.xMm-projected.xMm;
+            const float ey=actual.yMm-projected.yMm;
+            const float ez=actual.zMm-target.zMm;
+            if(ex*ex+ey*ey+ez*ez>1.0f)continue; // <=1 mm nominal FK residual
+            // Prefer short motions and a reasonably down-pointing gripper.
+            float cost=0.f;
+            for(uint8_t j=0;j<JOINT_COUNT;j++) {
+                const float travel=p.deg[j]-prior.deg[j];
+                cost+=travel*travel;
+            }
+            // Tiny penalty favors relaxed wrists when travel is comparable.
+            cost+=0.3f*(wrist+95.f)*(wrist+95.f);
+            if(cost<best[sign].cost){best[sign].valid=true;best[sign].pose=p;best[sign].cost=cost;}
+        }
+    }
+    Serial.print(F("  Elbow-UP: "));
+    if(best[0].valid){printJointPose(best[0].pose);Serial.println();}
+    else Serial.println(F("not available"));
+    Serial.print(F("  Elbow-DOWN: "));
+    if(best[1].valid){printJointPose(best[1].pose);Serial.println();}
+    else Serial.println(F("not available"));
+    const uint8_t desired=(preferredBranch==1?0:1);
+    const uint8_t other=1-desired;
+    if(best[desired].valid)out=best[desired].pose;
+    else if(best[other].valid){
+        out=best[other].pose;
+        Serial.println(F("  NOTE: preferred branch unavailable, using other elbow branch."));
+    }else{
+        Serial.println(F("  NO valid elbow-up/down pose under joint limits and wrist presets."));
+        return false;
+    }
+    return true;
 }
 
-static void printJointSweepEstimate(const Pose &,const Pose &,const char *);
-
-static bool goTo(float x,float y,float z,const char *name,
-                 const char *quad,bool detailed=false,bool spin=false) {
-  if(!dryRun && emergencyStopRequested())return false;
-  const CartesianPoint target={x,y,z};
-  const CartesianPoint current=forwardKinematics(cursor);
-  const float dx=current.x-x,dy=current.y-y,dz=current.z-z;
-  // Avoid a fake 'rise' on consecutive blocks already at clearance height.
-  if(dx*dx+dy*dy+dz*dz<ZERO_MOVE_CM*ZERO_MOVE_CM)return true;
-  Pose next={};
-  uint8_t n=0;
-  if(!choosePose(target,cursor,next,n,name,detailed))return false;
-  if(spin) {
-    // Rotate BEFORE descending, while high above the finished stack.
-    // Keep T2 in its positive-elbow family rather than forcing a T1 pose.
-    next.deg[J_WRIST_ROLL]=-90.0f;
-    if(!poseWithinJointLimits(next,false))return false;
-  }
-  printJointSweepEstimate(cursor,next,name);
-  return moveSolved(next,n,target,name,quad);
+static bool precompute(uint8_t family) {
+    Pose cursor=getCurrentPose();
+    for(uint8_t b=0;b<5;++b) {
+        for(uint8_t s=0;s<4;++s) {
+            const uint8_t idx=(uint8_t)(b*4+s);
+            if(!solveStep(b,s,cursor,family,plan[idx])) {
+                Serial.print(F("DEMO stopped before movement: unsolvable block "));
+                Serial.print(b+1);Serial.print(F(" step "));Serial.println(s+1);
+                return false;
+            }
+            cursor=plan[idx];
+        }
+    }
+    return true;
 }
 
-// Print a small amount of FK-based path information. These checks describe
-// predicted tool motion ONLY, not link/body/cube collision clearance.
-// Only a visual inspection can confirm real-world clearance.
-static void printJointSweepEstimate(const Pose &from,const Pose &to,
-                                    const char *name) {
-  float lowest=1000.0f;
-  const CartesianPoint a=forwardKinematics(from),b=forwardKinematics(to);
-  float worstXY=0.0f;
-  for(uint8_t k=1;k<=9;k++) {
-    const float t=(float)k/10.0f;
-    Pose p={};
-    for(uint8_t j=0;j<JOINT_COUNT;j++)
-      p.deg[j]=from.deg[j]+t*(to.deg[j]-from.deg[j]);
-    const CartesianPoint c=forwardKinematics(p);
-    if(!isfinite(c.x)||!isfinite(c.y)||!isfinite(c.z))continue;
-    lowest=fminf(lowest,c.z);
-    const float idealX=a.x+t*(b.x-a.x);
-    const float idealY=a.y+t*(b.y-a.y);
-    const float drift=hypotf(c.x-idealX,c.y-idealY);
-    worstXY=fmaxf(worstXY,drift);
-  }
-  Serial.print(F("  Modeled sweep "));Serial.print(name);
-  Serial.print(F(": min Z="));Serial.print(lowest,1);
-  Serial.print(F(" cm, max XY bend="));Serial.print(worstXY,1);
-  Serial.println(F(" cm. NOT collision clearance."));
-}
-
-static bool runBlock(uint8_t index) {
-  blockIndex=index;
-  blockArmMoves=0;
-  const BlockInstruction &b=BLOCKS[index];
-  const float sx=xCm(b.sx,b.sy),sy=yCm(b.sy);
-  const float dx=xCm(b.dx,b.dy),dy=yCm(b.dy);
-  const float srcCruise=fmaxf(MIN_CRUISE,b.pickupZ+CLEARANCE);
-  const float dstCruise=fmaxf(srcCruise,b.dropZ+CLEARANCE);
-  const char *sourceQuad=quadrantShort(b.sx,b.sy);
-  const char *destQuad=quadrantShort(b.dx,b.dy);
-
-  Serial.print(F("\n==== DEMO BLOCK "));Serial.print(index+1);
-  Serial.println(F(" / 5 ===="));
-  Serial.print(F("Pickup GRID: "));Serial.print(b.sx,2);Serial.print(' ');
-  Serial.print(b.sy,2);Serial.print(F(" Q"));Serial.println(quadrantLong(b.sx,b.sy));
-  Serial.print(F("Drop GRID: "));Serial.print(b.dx,2);Serial.print(' ');
-  Serial.print(b.dy,2);Serial.print(F(" Q"));Serial.println(quadrantLong(b.dx,b.dy));
-  Serial.print(F("Pickup / place Z cm: "));
-  Serial.print(b.pickupZ,2);Serial.print(F(" / "));Serial.println(b.dropZ,2);
-  if(!checkMajorTargets(b,srcCruise,dstCruise)) {
-    Serial.println(F("DEMO: key-pose preflight failed; no movement for this block."));
-    return false;
-  }
-  if(!dryRun) {
-    if(emergencyStopRequested()) return false;
-    openGripper();
-    if(gripperUs!=GRIPPER_OPEN_US)return false;
-  }
-
-  // 1/4: elevated approach over the source tower. Leaving the PREVIOUS
-  // destination is diagonal (no extra destination retract). Check visually.
-  if(!goTo(sx,sy,srcCruise,"1/4 source above",sourceQuad,true))return false;
-
-  // 2/4: descend at a fixed X/Y to the source block center.
-  if(!goTo(sx,sy,b.pickupZ,"2/4 source pickup",sourceQuad,true))return false;
-  if(!dryRun) {
-    Serial.println(F("DEMO: closing gripper (grasp not sensor-verified)."));
-    closeGripper();
-    if(gripperUs!=GRIPPER_CLOSE_US)return false;
-  }
-
-  // 3/4: a SINGLE smooth diagonal LIFT + TRANSLATE to the destination
-  // clearance position. This eliminates the extra source lift and midpoint
-  // stops. It is not a Cartesian line and may clash with nearby blocks.
-  if(!goTo(dx,dy,dstCruise,"3/4 lift and cross",destQuad,true,index==4))return false;
-
-  // 4/4: lower at the destination X/Y, with wrist already oriented for
-  // the camera on block 5. The figurine turn is NOT a separate motion.
-  if(index==4) {
-    // Original camera pose (Q 49 -2.7 -55.5 -104.3 -90) is an
-    // experimentally tested T1 pose. For T2, preserve the T2 elbow
-    // solution and apply only wrist roll = -90 to keep its branch.
-    if(branch==1) {
-      const Pose show={{49.0f,-2.7f,-55.5f,-104.3f,-90.0f}};
-      Pose calculated={};uint8_t found=0;
-      const CartesianPoint drop={dx,dy,b.dropZ};
-      if(!choosePose(drop,cursor,calculated,found,"final figurine",true))return false;
-      bool nearby=true;
-      for(uint8_t j=0;j<4;j++)
-        if(fabsf(show.deg[j]-calculated.deg[j])>4.0f)nearby=false;
-      if(nearby && poseWithinJointLimits(show,false)) {
-        Serial.println(F("DEMO: combining measured Captain America Q and placement."));
-        printJointSweepEstimate(cursor,show,"4/4 figurine place+turn");
-        if(!moveSolved(show,found,drop,"4/4 figurine place+turn",destQuad))return false;
-      } else if(!goTo(dx,dy,b.dropZ,"4/4 figurine place+turn",
-                           destQuad,true,true))return false;
-    } else if(!goTo(dx,dy,b.dropZ,"4/4 T2 figurine place+turn",
-                         destQuad,true,true))return false;
-  } else {
-    if(!goTo(dx,dy,b.dropZ,"4/4 destination place",destQuad,true))return false;
-  }
-  if(!dryRun) {
-    Serial.println(F("DEMO: opening gripper (release not sensor-verified)."));
-    openGripper();
-    if(gripperUs!=GRIPPER_OPEN_US)return false;
-  }
-  if(EXTRA_RETRACT_AFTER_RELEASE) {
-    Serial.println(F("DEMO: optional extra empty-gripper retract (fifth arm move)."));
-    if(!goTo(dx,dy,dstCruise,"5/5 optional destination retract",destQuad,true,
-             index==4))return false;
-  }
-  Serial.print(F("DEMO arm movements for block "));
-  Serial.print(index+1);Serial.print(F(": "));Serial.println(blockArmMoves);
-  if(!EXTRA_RETRACT_AFTER_RELEASE)
-    Serial.println(F("CAUTION: direct diagonal departure; no empty-gripper retract."));
-  Serial.print(F("DEMO object "));Serial.print(index+1);
-  Serial.println(dryRun ? F(" dry-run route valid (IK only).") :
-                          F(" movement attempted; placement not sensed."));
-  return true;
+static bool execute() {
+    for(uint8_t b=0;b<5;++b) {
+        Serial.print(F("\n==== MOVING BLOCK "));
+        Serial.print(b+1);Serial.println(F(" / 5 ===="));
+        openGripper();
+        for(uint8_t s=0;s<4;++s) {
+            const uint8_t idx=(uint8_t)(b*4+s);
+            Serial.print(F("DEMO motion "));Serial.print(s+1);
+            Serial.print(F("/4: "));Serial.println(STEP_NAME[s]);
+            if(!geometricMovePoseFast(plan[idx])) {
+                Serial.println(F("DEMO halted (abort, limits, or move error)."));
+                return false;
+            }
+            if(s==1) {
+                Serial.println(F("DEMO: close gripper."));
+                closeGripper();
+            }
+        }
+        Serial.println(F("DEMO: release block."));
+        openGripper();
+        if(EXTRA_RETRACT_AFTER_RELEASE) {
+            Serial.println(F("EXTRA_RETRACT_AFTER_RELEASE not implemented in the 4-stop plan."));
+            return false;
+        }
+    }
+    const Pose home={{0.f,0.f,0.f,0.f,0.f}};
+    Serial.println(F("DEMO: return to calibrated home."));
+    if(!geometricMovePoseFast(home))return false;
+    moveGripper(GRIPPER_CENTER_US);
+    Serial.println(F("=== FIVE-BLOCK ANALYTICAL IK DEMO COMPLETE ==="));
+    Serial.println(F("Grasps and final object positions were not sensor-verified."));
+    return true;
 }
 } // anonymous namespace
 
 bool runFiveObjectDemo(uint8_t selectedBranch,bool checkOnly) {
-  if(selectedBranch!=1 && selectedBranch!=2) {
-    Serial.println(F("DEMO: use DEMO 1 or DEMO 2."));return false;
-  }
-  if(!initialized || armState!=ArmState::IDLE) {
-    Serial.println(F("DEMO: initialize with I and leave arm IDLE."));return false;
-  }
-  branch=selectedBranch;
-  dryRun=checkOnly;
-  cursor=getCurrentPose();
-#if defined(__AVR__)
-  const int16_t freeBytes=demoFreeSram();
-  Serial.print(F("DEMO free SRAM: "));Serial.print(freeBytes);
-  Serial.println(F(" bytes"));
-  if(freeBytes<900) {
-    Serial.println(F("DEMO STOP: insufficient SRAM headroom for IK."));
-    return false;
-  }
-#endif
-  Serial.println(checkOnly ?
-    F("DEMO CHECK: sequential simulated IK; absolutely NO motor movement.") :
-    F("DEMO ONLINE: preflight next block, then solve/move one waypoint at a time."));
-  Serial.print(F("Selected family: T"));Serial.print(branch);
-  Serial.println(branch==1 ? F(" elbow-UP") : F(" elbow-DOWN"));
-  Serial.println(F("X/Y grid squares; Z physical cm. FK/IK use physical cm."));
-  if(!checkOnly)clearDemoSummary();
-  for(uint8_t b=0;b<5;b++) {
-    if(!runBlock(b)) {
-      Serial.print(F("DEMO HALTED at block "));Serial.println(b+1);
-      Serial.println(F("No further motor instructions will be issued."));
-      Serial.println(F("Check whether an object remains in the gripper."));
-      return false;
+    if(selectedBranch!=1 && selectedBranch!=2) {
+        Serial.println(F("Usage: DEMO [CHECK] 1 or DEMO [CHECK] 2"));return false;
     }
-  }
-  if(checkOnly) {
-    Serial.println(F("DEMO CHECK PASSED: IK endpoints, NOT collision clearance; NO MOTORS MOVED."));
-    Serial.println(F("Online DEMO will solve each step again as it executes."));
-    return true;
-  }
-  Serial.println(F("DEMO: returning to calibrated home."));
-  const Pose home={{0.0f,0.0f,0.0f,0.0f,0.0f}};
-  if(!movePose(home)) {
-    Serial.println(F("DEMO home return aborted."));return false;
-  }
-  moveGripper(GRIPPER_CENTER_US);
-  Serial.println(F("=== FIVE-OBJECT DEMO COMPLETE (COMMANDS ONLY) ==="));
-  Serial.println(F("5 transfers attempted; grasp and tower height not sensed."));
-  Serial.println(F("Estimated top = 13.27 cm if final object is cube-sized."));
-  Serial.println(F("Actual figurine/tower height requires measurement."));
-  showDemoSummary(5,13.27f,branch);
-  return true;
+    if(!initialized || armState!=ArmState::IDLE) {
+        Serial.println(F("Initialize with I and return to IDLE first."));return false;
+    }
+    Serial.println(F("Five-block TWO-BRANCH analytic IK (J4 pitch free)."));
+    Serial.println(F("X/Y: old graph-paper squares; Z: cm; internally WORLD mm."));
+#if DEMO_RELOCATE_SOURCE_LAYOUT
+    Serial.println(F("RELOCATED sources: B1/2/3 at (3,15)/(3,15)/(3,14); B5 at (-4,-27)."));
+#else
+    Serial.println(F("Original source coordinates; J1 +/-90 range is provisional."));
+#endif
+    Serial.println(F("Coordinates refer to tool TIP, not guaranteed jaw-center offset."));
+    Serial.print(F("FIELD ADJUST: all stops Z +"));
+    Serial.print(TIP_Z_LIFT_CM,2);
+    Serial.println(F(" cm; destinations shift +X/+Y in grid squares:"));
+    Serial.print(F("  +X "));Serial.print(DROP_X_OUT_GRID,2);
+    Serial.print(F("  +Y "));Serial.println(DROP_Y_OUT_GRID,2);
+    Serial.print(F("T"));Serial.print(selectedBranch);
+    Serial.println(F(" elbow branch preferred; alternate permitted if needed."));
+    Serial.println(F("Checking 20 stops with TWO elbow branches each before motion..."));
+    if(!precompute(selectedBranch))return false;
+    if(checkOnly) {
+        Serial.println(F("DEMO CHECK PASSED: all 20 analytic targets reachable. NO MOVEMENT."));
+        return true;
+    }
+    Serial.println(F("DEMO: moving 20 planned joints poses + gripper operations."));
+    Serial.println(F("No body/board collision model; use physical servo power cutoff."));
+    return execute();
 }

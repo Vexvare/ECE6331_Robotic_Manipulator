@@ -11,6 +11,8 @@
 
 #include "Safety.h"
 #include "Kinematics.h"
+#include "GeometricKinematics.h"
+#include "GeometricMotion.h"
 #include "BlockTransfer.h"
 #include "AutoTransfer.h"
 #include "StackTransfer.h"
@@ -567,6 +569,165 @@ static void printStatus()
 
 
 // ==================================================================
+// READ-ONLY ANALYTICAL KINEMATICS DIAGNOSTICS
+//
+// GFK [base shoulder elbow wristPitch]   - geometric forward kinematics
+// GIK xMm yMm zMm toolPitchDeg           - geometric inverse kinematics
+//
+// Unlike the legacy F/N/GO commands, these use WORLD MILLIMETERS,
+// a point at the physical TOOL TIP, and the new rigid geometric model.
+// They never command servos or arm motion.
+// ==================================================================
+
+static bool readGeometricNumbers(char *cursor, float *numbers, uint8_t count)
+{
+    for (uint8_t i = 0; i < count; ++i)
+    {
+        skipSpaces(cursor);
+        char *end = cursor;
+        const float value = strtod(cursor, &end);
+        if (end == cursor || !isfinite(value))
+            return false;
+        numbers[i] = value;
+        cursor = end;
+    }
+
+    skipSpaces(cursor);
+    return *cursor == '\0';
+}
+
+static void printGeometricXYZ(
+    const GeometricKinematics::Point3 &point)
+{
+    Serial.print(point.xMm, 2);
+    Serial.print(F("  "));
+    Serial.print(point.yMm, 2);
+    Serial.print(F("  "));
+    Serial.println(point.zMm, 2);
+}
+
+static void runGeometricFK(char *args)
+{
+    float degrees[4] = {};
+    skipSpaces(args);
+    if (*args == '\0')
+    {
+        if (!initialized)
+        {
+            Serial.println(F("GFK: initialize with I, or supply four angles."));
+            return;
+        }
+        const Pose current = getCurrentPose();
+        degrees[0] = current.deg[J_BASE];
+        degrees[1] = current.deg[J_SHOULDER];
+        degrees[2] = current.deg[J_ELBOW];
+        degrees[3] = current.deg[J_WRIST_YAW]; // physical J4 wrist pitch
+    }
+    else if (!readGeometricNumbers(args, degrees, 4))
+    {
+        Serial.println(F("Usage: GFK [base shoulder elbow wristPitch]"));
+        return;
+    }
+
+    const GeometricKinematics::Angles4 q = {
+        degrees[0], degrees[1], degrees[2], degrees[3]
+    };
+    const GeometricKinematics::Angles3 first3 = {
+        degrees[0], degrees[1], degrees[2]
+    };
+    Serial.println(F("=== GEOMETRIC FK (READ ONLY) ==="));
+    Serial.println(F("Frame: world XYZ in MILLIMETERS, not grid squares."));
+    Serial.println(F("Angles: commanded/supplied, NOT measured feedback."));
+    Serial.print(F("J1 J2 J3 J4 (deg): "));
+    for (uint8_t j=0; j<4; ++j)
+    {
+        if (j) Serial.print(' ');
+        Serial.print(degrees[j], 2);
+    }
+    Serial.println();
+    bool insideLimits = true;
+    for (uint8_t j=0; j<4; ++j)
+    {
+        if (degrees[j] < safeJointMinDeg(j) ||
+            degrees[j] > CAL[j].maxDeg)
+            insideLimits = false;
+    }
+    if (!insideLimits)
+        Serial.println(F("NOTE: one or more angles are outside configured limits."));
+    Serial.print(F("J4 center XYZ (mm): "));
+    printGeometricXYZ(GeometricKinematics::forwardWristCenter(first3));
+    Serial.print(F("J5 center XYZ (mm): "));
+    printGeometricXYZ(GeometricKinematics::forwardJ5Center(q));
+    Serial.print(F("Tool TIP XYZ (mm): "));
+    printGeometricXYZ(GeometricKinematics::forwardTip(q));
+    Serial.print(F("Tool pitch from WORLD vertical (deg): "));
+    Serial.println(GeometricKinematics::toolPitchDeg(q), 2);
+    Serial.println(F("Tip is the axis ENDPOINT, not the jaw midpoint."));
+    Serial.println(F("Rigid model only: J2 sag is NOT included."));
+    Serial.println(F("NO MOTION. Current servo state unchanged."));
+}
+
+static void runGeometricIK(char *args)
+{
+    float value[4] = {};
+    if (!readGeometricNumbers(args, value, 4))
+    {
+        Serial.println(F("Usage: GIK xMm yMm zMm toolPitchDeg"));
+        return;
+    }
+
+    const GeometricKinematics::Point3 target = {
+        value[0], value[1], value[2]
+    };
+    const float pitchDeg = value[3];
+    const GeometricKinematics::Limits4 limits = {
+        {safeJointMinDeg(J_BASE),      CAL[J_BASE].maxDeg},
+        {safeJointMinDeg(J_SHOULDER),  CAL[J_SHOULDER].maxDeg},
+        {safeJointMinDeg(J_ELBOW),     CAL[J_ELBOW].maxDeg},
+        {safeJointMinDeg(J_WRIST_YAW), CAL[J_WRIST_YAW].maxDeg}
+    };
+    GeometricKinematics::Angles4 results[4] = {};
+    const size_t count = GeometricKinematics::inverseTipWithPitch(
+        target, pitchDeg, limits, results);
+
+    Serial.println(F("=== GEOMETRIC IK PREVIEW (READ ONLY) ==="));
+    Serial.println(F("World XYZ in MILLIMETERS; target is tool TIP."));
+    Serial.print(F("Target TIP XYZ (mm): "));
+    printGeometricXYZ(target);
+    Serial.print(F("Requested tool pitch (deg): "));
+    Serial.println(pitchDeg, 2);
+    Serial.print(F("Geometrically valid candidates within J1-J4 limits: "));
+    Serial.println((unsigned int)count);
+
+    for (size_t i=0; i<count; ++i)
+    {
+        const GeometricKinematics::Angles4 &q = results[i];
+        const GeometricKinematics::Point3 actual =
+            GeometricKinematics::forwardTip(q);
+        const float dx=actual.xMm-target.xMm;
+        const float dy=actual.yMm-target.yMm;
+        const float dz=actual.zMm-target.zMm;
+        const float residual=sqrtf(dx*dx+dy*dy+dz*dz);
+
+        Serial.print(F("Candidate "));
+        Serial.print((unsigned int)(i+1));
+        Serial.print(F(" [J1 J2 J3 J4] deg: "));
+        Serial.print(q.baseDeg, 2);      Serial.print(' ');
+        Serial.print(q.shoulderDeg, 2);  Serial.print(' ');
+        Serial.print(q.elbowDeg, 2);     Serial.print(' ');
+        Serial.println(q.wristPitchDeg, 2);
+        Serial.print(F("  FK tip XYZ (mm): "));
+        printGeometricXYZ(actual);
+        Serial.print(F("  Geometric residual (mm): "));
+        Serial.println(residual, 3);
+    }
+    if (count == 0)
+        Serial.println(F("No solution for this target/pitch within configured limits."));
+    Serial.println(F("J5 roll is free; no physical collision testing performed."));
+    Serial.println(F("NO MOTION. Do NOT use these poses for motion yet."));
+}
+
+// ==================================================================
 // COMMAND PROCESSOR
 // ==================================================================
 
@@ -578,6 +739,62 @@ static void processLine(char *input)
     if (!*input)
         return;
 
+    // Executable analytical IK commands (WORLD mm and absolute tool pitch).
+    // Handle ahead of the legacy GO command, which uses a different model.
+    const bool isIKGO =
+        (strncmp(input, "IKGO", 4)==0 || strncmp(input, "ikgo", 4)==0) &&
+        (input[4]=='\0' || input[4]==' ' || input[4]=='\t');
+    const bool isIKDEMO =
+        (strncmp(input, "IKDEMO", 6)==0 || strncmp(input, "ikdemo", 6)==0) &&
+        (input[6]=='\0' || input[6]==' ' || input[6]=='\t');
+    if (isIKGO || isIKDEMO)
+    {
+        if (autoTransferActive() || blockTransferActive())
+        {
+            Serial.println(F("IK motion refused: finish/cancel transfer first."));
+            return;
+        }
+        // Clear stale legacy IK previews, just like other motion commands.
+        previewCount=0;
+        selectedPreview=-1;
+        ikStepArmed=false;
+        if (isIKDEMO)
+        {
+            char *tail=input+6;
+            skipSpaces(tail);
+            if (*tail) { Serial.println(F("Usage: IKDEMO")); return; }
+            geometricIKDemo();
+            return;
+        }
+        float values[4]={};
+        if (!readGeometricNumbers(input+4,values,4))
+        {
+            Serial.println(F("Usage: IKGO xMm yMm zMm toolPitchDeg"));
+            return;
+        }
+        const GeometricKinematics::Point3 tip={values[0],values[1],values[2]};
+        geometricIKMove(tip,values[3]);
+        return;
+    }
+
+    // New geometric-model diagnostics. Handle before legacy 1-char parser.
+    // Neither command moves the arm or changes IK preview state.
+    const bool isGFK =
+        (strncmp(input,"GFK",3)==0 || strncmp(input,"gfk",3)==0) &&
+        (input[3]=='\0' || input[3]==' ' || input[3]=='\t');
+    const bool isGIK =
+        (strncmp(input,"GIK",3)==0 || strncmp(input,"gik",3)==0) &&
+        (input[3]=='\0' || input[3]==' ' || input[3]=='\t');
+    if (isGFK)
+    {
+        runGeometricFK(input+3);
+        return;
+    }
+    if (isGIK)
+    {
+        runGeometricIK(input+3);
+        return;
+    }
 
     // LIFT gridX gridY finalZ(cm) -- keep physical X/Y approximately constant during
     // a source-tower rise.  Pre-plan ALL intermediate IK poses, then execute
@@ -2163,6 +2380,15 @@ void printMenu()
     Serial.println(
         F("============== COMMANDS ==============")
     );
+    Serial.println(F("GFK [b s e w] - NEW geometric FK: J4/J5/TIP XYZ in world mm; NO MOTION"));
+    Serial.println(F("GIK xMm yMm zMm pitch - NEW geometric IK preview; NO MOTION"));
+    Serial.println(F("IKGO xMm yMm zMm pitch - ANALYTIC IK + ACTUAL MOVEMENT (world mm)"));
+    Serial.println(F("IKDEMO - four-waypoint MOVING demo using analytic IK"));
+    Serial.println(F("  IKGO/IKDEMO: J5 unchanged; type X during movement to abort."));
+    Serial.println(F("  GFK/GIK use world MILLIMETERS and physical TOOL TIP (not grid/jaw center)."));
+    Serial.println(F("  GFK alone reads current COMMANDED pose; GFK b s e w is offline."));
+    Serial.println(F("  GIK pitch: tool axis angle from world vertical in radial plane."));
+    Serial.println(F("  GFK/GIK do NOT check geometry collisions or J2 sag."));
     Serial.println(F("F  - predict XYZ from current commanded pose (NO MOTION)"));
     Serial.println(F("N x y z  - 2-branch IK search; x/y grid squares, z cm"));
     Serial.println(F("T 1  - select and inspect candidate 1 (NO MOTION)"));
