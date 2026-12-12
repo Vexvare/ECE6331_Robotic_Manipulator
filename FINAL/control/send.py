@@ -131,6 +131,7 @@ finalPos = [
 ]
 
 # move robot to position 'qFinal' at step time of 'step'
+#returns pos
 def move(qFinal: list, step: float):
     pos0 = _calcPos(pos[0], qFinal[0], step)
     pos1 = _calcPos(pos[1], qFinal[1], step)
@@ -141,6 +142,7 @@ def move(qFinal: list, step: float):
     pos[2] = qFinal[2]
     pos[3] = qFinal[3]
     _sendMove([pos0, pos1, pos2, pos3])
-    if(SERIAL): ser.close()
 
-if(__name__ == "__main__"): move(finalPos[0], 0.1)
+if(__name__ == "__main__"): 
+    move(finalPos[0], 0.1)
+    ser.close()

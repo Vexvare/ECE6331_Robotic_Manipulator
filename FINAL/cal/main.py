@@ -2,8 +2,9 @@ import cv2 as cv
 from pyapriltags import Detector
 from colors import *
 from r2rpy import r2pry
+import os
 
-DEVICE = "/dev/video0"
+DEVICE = "/dev/video4"
 BACKEND = cv.CAP_V4L2
 
 # Camera intrinsics
@@ -19,7 +20,14 @@ c = [[617.75383298,   0,         416.13587915],
 
 
 def main() -> int:
+    os.system("cameractrls -d /dev/video4 -c saturation=64")
+    os.system("cameractrls -d /dev/video4 -c auto_exposure=manual_mode")
+    os.system("cameractrls -d /dev/video4 -c exposure_time_absolute=3000")
+    os.system("cameractrls -d /dev/video4 -c contrast=200")
+    os.system("cameractrls -d /dev/video4 -c sharpness=0")
     cam = cv.VideoCapture(DEVICE, BACKEND)
+    cam.set(cv.CAP_PROP_FRAME_HEIGHT, 600)
+    cam.set(cv.CAP_PROP_FRAME_WIDTH, 800)
     if (cam.isOpened()):
         print(f"{CYAN}[ STATUS ]{ENDC} Opened video stream")
     while (cam.isOpened()):

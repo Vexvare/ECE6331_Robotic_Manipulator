@@ -31,6 +31,11 @@ void _init(){
   _moveLinear(1550, 1450, 1110, 930);
 }
 
+// Does absolutely nothing -> placeholder
+void nop(){
+  return;
+}
+
 void setup() {
   Serial.begin(115200);
   pwm.begin();
@@ -55,6 +60,7 @@ uint16_t j3 = 0;
 uint8_t done[4] = {0, 0, 0, 0};
 uint8_t doneFlag = 0;
 uint8_t finished = 0;
+uint8_t gripperState = 0;
 
 void move(){
   for(uint8_t i = 0; i < STEPS; i++){
@@ -184,6 +190,8 @@ void loop() {
       }
       done[3] = 1;
     }
+    if(cmd == 0x74){ gripperState = 0; } // open gripper 
+    if(cmd == 0x75){ gripperState = 1; } // close gripper
   }
   if(done[0] && done[1] && done[2] && done[3]){ doneFlag = true; }
   if(doneFlag && !finished) printFinalData();
