@@ -92,7 +92,7 @@ def _calcPos(qi: int, qf: int, step: float) -> list:
     print(f"Duration: {step*STEPS}")
     return pos
 
-pos = [1550, 1450, 1110, 930]
+pos = [1550, 1500, 1150, 1120]
 
 vals = [
     [0, 2, 4, 8],

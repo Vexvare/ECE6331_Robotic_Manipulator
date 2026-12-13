@@ -2,12 +2,18 @@
 #include <Adafruit_PWMServoDriver.h>
 
 const uint8_t STEPS = 25;
-const uint16_t MOVE_DELAY = 50; //ms
+const uint16_t MOVE_DELAY = 40; //ms
+
+#define IN1 18
+#define IN2 17
+#define IN3 16
+#define IN4 15
+#define SOL 14
 
 Adafruit_PWMServoDriver pwm(0x40);
 
 // j0...j3
-uint8_t chan[] = {3, 4, 5, 6};
+uint8_t chan[] = {7, 8, 9, 10};
 
 uint16_t limits[][2] = {
   {580, 2500},   // j0 -> base -> {min, max} -> ch3
@@ -28,7 +34,7 @@ void _moveLinear(uint16_t j0, uint16_t j1, uint16_t j2, uint16_t j3){
 }
 
 void _init(){ 
-  _moveLinear(1550, 1450, 1110, 930);
+  _moveLinear(1550, 1500, 1150, 1120);
 }
 
 // Does absolutely nothing -> placeholder
@@ -37,12 +43,22 @@ void nop(){
 }
 
 void setup() {
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(SOL, OUTPUT);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+  digitalWrite(SOL, LOW);
   Serial.begin(115200);
   pwm.begin();
   pwm.setPWMFreq(50);
   delay(300);
   _init();
-  delay(1500);
+  delay(1000);
 }
 
 uint8_t buf0[80];      // allocate byte buffers of len size with some headroom
@@ -78,28 +94,7 @@ void move(){
   _moveLinear(pos[0], pos[1], pos[2], pos[3]);
 }
 
-void printFinalData(){
-  Serial.print(" Final joint values: ");
-  Serial.print(j0);
-  Serial.print(", ");
-  Serial.print(j1);
-  Serial.print(", ");
-  Serial.print(j2);
-  Serial.print(", ");
-  Serial.print(j3);
-  Serial.print("\n");
-  Serial.println(" Data J0: ");
-  for(uint8_t i = 0; i < STEPS; i++) { Serial.print(valBuf0[i]); Serial.print(" "); }
-  Serial.print("\n");
-  Serial.println(" Data J1: ");
-  for(uint8_t i = 0; i < STEPS; i++) { Serial.print(valBuf1[i]); Serial.print(" "); }
-  Serial.print("\n");
-  Serial.println(" Data J2: ");
-  for(uint8_t i = 0; i < STEPS; i++) { Serial.print(valBuf2[i]); Serial.print(" "); }
-  Serial.print("\n");
-  Serial.println(" Data J3: ");
-  for(uint8_t i = 0; i < STEPS; i++) { Serial.print(valBuf3[i]); Serial.print(" "); }
-  Serial.print("\n");
+void execute(){
   finished = 1;
   done[0] = 0;
   done[1] = 0;
@@ -123,16 +118,35 @@ void clearBuffers(){
   }
 }
 
+void openGripper(){
+  digitalWrite(SOL, HIGH);
+  delay(3000);
+  digitalWrite(SOL, LOW);
+  delay(500);
+  digitalWrite(SOL, HIGH);
+  delay(500);
+  digitalWrite(SOL, LOW);
+  delay(100);
+  digitalWrite(SOL, HIGH);
+  delay(300);
+  digitalWrite(SOL, LOW);
+  delay(100);
+}
+
+void closeGripper(){
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN3, HIGH);
+  delay(3000);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN3, LOW);
+}
+
 void loop() {
-  // Command format in bytes: start -> little endian data -> end
-  // 0x02 (start) <j0L> <j0H> <j1L> <j1H> <j2L> <j2H> <j3L> <j3H> (end)
+  // Command format in bytes: start -> len -> little endian data
   uint8_t cmd = 0x00;
   uint8_t len = 0;
   if(Serial.available()){
     delay(20);
-    Serial.print("Bytes in RX buffer: ");
-    Serial.print(Serial.available());
-    Serial.print("\n");
     Serial.readBytes(&cmd, 1);
     if(cmd == 0x70){  // Read buffer for J0
       doneFlag = 0;
@@ -147,6 +161,7 @@ void loop() {
         if(i%2 == 0){ valBuf0[idx] = (buf0[i+1] << 8) | buf0[i]; idx++; }
       }
       done[0] = 1;
+      //Serial.write(0x60);
     }
     if(cmd == 0x71){  // Read buffer for J1
       doneFlag = 0;
@@ -161,6 +176,7 @@ void loop() {
         if(i%2 == 0){ valBuf1[idx] = (buf1[i+1] << 8) | buf1[i]; idx++; }
       }
       done[1] = 1;
+      //Serial.write(0x60);
     }
     if(cmd == 0x72){  // Read buffer for J2
       doneFlag = 0;
@@ -175,6 +191,7 @@ void loop() {
         if(i%2 == 0){ valBuf2[idx] = (buf2[i+1] << 8) | buf2[i]; idx++; }
       }
       done[2] = 1;
+      //Serial.write(0x60);
     }
     if(cmd == 0x73){  // Read buffer for J3
       doneFlag = 0;
@@ -189,10 +206,17 @@ void loop() {
         if(i%2 == 0){ valBuf3[idx] = (buf3[i+1] << 8) | buf3[i]; idx++; }
       }
       done[3] = 1;
+      //Serial.write(0x60);
     }
-    if(cmd == 0x74){ gripperState = 0; } // open gripper 
-    if(cmd == 0x75){ gripperState = 1; } // close gripper
+    if(cmd == 0x74 && gripperState){ // open gripper 
+      openGripper();
+      gripperState = 0;
+    }  
+    if(cmd == 0x75 && !gripperState){ // close gripper
+      closeGripper();
+      gripperState = 1;   
+    } 
   }
   if(done[0] && done[1] && done[2] && done[3]){ doneFlag = true; }
-  if(doneFlag && !finished) printFinalData();
+  if(doneFlag && !finished) execute();
 }
