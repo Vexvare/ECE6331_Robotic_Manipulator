@@ -167,39 +167,31 @@ camS: None
 def grip(angle: list, obj: str = "fork") -> None:
     global objectLock
     global skipFrames
+    objectLock = False
     print(f"Gripping object of type \"{obj}\"")
     grabPos = POS_GRAB_1
     grabPos[0] = angle[0]
     preFlightPos = POS_LOOK
     preFlightPos[0] = angle[0]
-    postFlightPos = preFlightPos
     dropPos: list = []
-    if(obj == "fork"): 
-        postFlightPos[0] = POS_DROP_FORK[0]
-        dropPos = POS_DROP_FORK
-    else: 
-        postFlightPos[0] = POS_DROP_SPOON[0]
-        dropPos = POS_DROP_SPOON
+    if(obj == "fork"):dropPos = POS_DROP_FORK
+    else: dropPos = POS_DROP_SPOON
     move(grabPos)
     sleep(4)
     closeGripper()
     sleep(4)
     move(preFlightPos)
     sleep(4)
-    move(postFlightPos)
-    sleep(4)
     move(dropPos)
     sleep(4)
     openGripper()
-    sleep(5)
-    objectLock = False
+    sleep(6)
     #clearCache = True
     _, frameT = camT.read()
     _, frameS = camS.read()
     _, frameT = camT.read()
     _, frameS = camS.read()
-
-
+    
 
 TOOL_CAM: str = "/dev/video6"
 SIDE_CAM: str = "/dev/video4" 
@@ -349,7 +341,7 @@ def main() -> None:
                     lookPos[0] += 2
                     objectLock = True
                 else:
-                    lookPos[0] -= 2
+                    lookPos[0] += 10
                     move(lookPos)
                     grip(lookPos, objName)
             else:   # quick gripping sequence on this offchance the x-coordinate aligns perfectly
